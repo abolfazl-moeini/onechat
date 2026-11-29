@@ -68,9 +68,17 @@ def _print_executors(client: AsfClient, echo: Callable[[str], None]) -> None:
     for spec in client.config.executors:
         executor = client.executors.get(spec.id)
         cooldown = "yes" if _cooldown_active(client, spec.id) else "no"
+        extras = []
+        if spec.only_skills:
+            extras.append(f"only_skills={','.join(sorted(spec.only_skills))}")
+        if spec.exclude_skills:
+            extras.append(f"exclude_skills={','.join(sorted(spec.exclude_skills))}")
+        if spec.reasoning_effort:
+            extras.append(f"effort={spec.reasoning_effort}")
+        suffix = f" {' '.join(extras)}" if extras else ""
         echo(
             f"{spec.id}: kind={spec.kind} tier={int(spec.tier)} "
-            f"available={executor.available() if executor else False} cooldown={cooldown}"
+            f"available={executor.available() if executor else False} cooldown={cooldown}{suffix}"
         )
 
 

@@ -14,7 +14,7 @@ from typing import Any
 from .config import RouterConfig
 from .contracts import Capability, TurnRequest
 from .handoff import api_messages, delta_brief, handoff_brief
-from .scoring import detect_skills
+from .scoring import detect_skills, skill_allowed
 from .selector import Need, order_candidates
 
 logger = logging.getLogger("onechat.router")
@@ -49,6 +49,9 @@ def eligible_specs(need: Need, specs: list[Any], config: RouterConfig) -> list[A
         and (need.avoid_family is None or s.family != need.avoid_family)
         and s.id not in need.exclude
         and (s.cost.value != "paid" or config.tier_policy.allow_paid)
+        and (
+            s.id == need.executor_id or skill_allowed(s, need.skills, config.skill_routing.aliases)
+        )
     ]
 
 
@@ -281,7 +284,7 @@ def select_candidates(
     config: RouterConfig,
     usable: Callable[[Any], bool],
     workdir: Path | None = None,
-) -> tuple[list[Any], list[Any], dict[str, str]]:
+) -> tuple[list[Any], list[Any], dict[str, str], Need]:
     """Select and order candidates with skill detection and circuit overrides."""
     skills = need.skills
     if not skills and config.skill_routing.auto_detect:
@@ -300,7 +303,7 @@ def select_candidates(
         model_scores=config.model_scores,
     )
     eligible = eligible_specs(eff_need, specs, config)
-    return cands, eligible, roles
+    return cands, eligible, roles, eff_need
 
 
 def eff_need_same(need: Need, skills: tuple[str, ...]) -> bool:

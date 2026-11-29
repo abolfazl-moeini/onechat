@@ -137,9 +137,21 @@ executors:
     cost: free
     capabilities: [chat, code]
 
+  # Hard skill gate: never pick this model for an unrelated prompt.
+  - id: wp-specialist
+    kind: cli
+    profile: opencode
+    model: openrouter/nvidia/nemotron-3.5-super-vl-120b-a12b
+    tier: 2
+    cost: free
+    capabilities: [chat]
+    only_skills: [php, wordpress, sql]
+    reasoning_effort: xhigh
+
 tier_policy:
   cost_order: [free, subscription, paid]
   allow_paid: false
+  max_keywords: [lock-free, distributed consensus, compiler]
 
 cooldown:
   quota_cooldown_s: 7200
@@ -159,6 +171,17 @@ roles:
   reviewer: claude
   auditor: codex
 ```
+
+### Hard skill gates, tier escalation, and effort
+
+- `only_skills` / `exclude_skills` are **hard gates** on an executor: unless the prompt
+  explicitly pins it, an executor with `only_skills` is never selected when none of the
+  detected skills match (fail-closed). `exclude_skills` wins over `only_skills`.
+- `tier_policy.max_keywords` escalates matching prompts to `Tier.MAX`. Keep
+  `tier_policy.max_tier: 4` if you want that escalation to survive the final clamp.
+- `reasoning_effort: low|medium|high|xhigh|max` overrides the per-turn default for Codex
+  and Claude/agy, and appends `#<effort>` to OpenCode models that do not already carry a
+  variant.
 
 ---
 

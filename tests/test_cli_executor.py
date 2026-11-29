@@ -676,3 +676,39 @@ def test_cli_effort_flags() -> None:
         "-c",
         'model_reasoning_effort="high"',
     ]
+
+
+def test_spec_reasoning_effort_overrides_default_and_opencode_variant() -> None:
+    from onechat.config import CliProfile
+    from onechat.executors.cli import build_argv
+
+    codex_spec = spec(id="codex-high", profile="codex", model="gpt-6-luna", reasoning_effort="high")
+    argv_codex, _ = build_argv(CODEX, codex_spec, _req(prompt="Write a quick script"))
+    assert 'model_reasoning_effort="high"' in argv_codex
+    assert 'model_reasoning_effort="medium"' not in argv_codex
+
+    opencode_prof = CliProfile(
+        name="opencode",
+        binary="opencode",
+        new=["run", "{prompt}", "--format", "json", "-m", "{model}", "{auto}"],
+        resume=["run", "{prompt}", "--session", "{session_id}", "-m", "{model}", "{auto}"],
+        auto=[],
+        parser="opencode_json",
+    )
+    oc_spec = spec(
+        id="oc-muse",
+        profile="opencode",
+        model="opencode-go/muse-spark-1.3-contributor",
+        reasoning_effort="xhigh",
+    )
+    argv_oc, _ = build_argv(opencode_prof, oc_spec, _req(prompt="hello"))
+    assert "opencode-go/muse-spark-1.3-contributor#xhigh" in argv_oc
+
+    oc_already = spec(
+        id="oc-already",
+        profile="opencode",
+        model="opencode-go/deepseek-v4.1-flash#max",
+        reasoning_effort="high",
+    )
+    argv_oc2, _ = build_argv(opencode_prof, oc_already, _req(prompt="hello"))
+    assert "opencode-go/deepseek-v4.1-flash#max" in argv_oc2

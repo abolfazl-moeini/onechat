@@ -148,3 +148,22 @@ def test_resolve_model_scores_normalizes_case_free_and_skill_aliases() -> None:
         model_scores=model_scores,
     )
     assert sub_resolved["js"] == 88.0
+
+
+def test_detect_skills_supports_php_wordpress_sql_react_and_structural_opt_in(
+    tmp_path: Path,
+) -> None:
+    assert "php" in detect_skills(prompt="Fix src/Plugin.php")
+    assert "sql" in detect_skills(prompt="Optimize schema.sql query")
+    assert "wordpress" in detect_skills(prompt="Build WordPress admin page")
+    assert "react" in detect_skills(prompt="Update React dashboard component")
+
+    wp_dir = tmp_path / "wp"
+    wp_dir.mkdir()
+    (wp_dir / "composer.json").write_text("{}")
+    assert "php" in detect_skills(prompt="Fix bug", workdir=wp_dir)
+
+    cfg_struct = SkillRoutingConfig(detect_on_structural=True)
+    assert "architecture" in detect_skills(
+        prompt="Plan SWE architecture", task_kind="plan", cfg=cfg_struct
+    )

@@ -90,3 +90,13 @@ def test_api_spec_requires_chat_capability() -> None:
     # Plan 02 §2: api capabilities == {CHAT} exactly — an empty set is rejected.
     with pytest.raises(ValidationError, match="CHAT"):
         ExecutorSpec(**api_spec(capabilities=frozenset()))
+
+
+def test_skill_gates_are_normalized_and_invalid_types_fail_loudly() -> None:
+    spec = ExecutorSpec(**cli_spec(only_skills=[" PHP ", "WordPress"], exclude_skills="SQL, py"))
+    assert spec.only_skills == frozenset({"php", "wordpress"})
+    assert spec.exclude_skills == frozenset({"sql", "py"})
+
+    # A malformed mapping must not silently disable a hard gate (fail-open).
+    with pytest.raises(ValidationError, match="only_skills"):
+        ExecutorSpec(**cli_spec(only_skills={"php": True}))

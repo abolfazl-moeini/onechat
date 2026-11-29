@@ -37,6 +37,7 @@ from .router_helpers import (
     select_candidates,
     stale_session,
 )
+from .scoring import skill_allowed
 from .selector import Need, clamp_tier, coerce_tier, resolve_tier
 from .store import Store
 
@@ -113,7 +114,7 @@ class Router:
 
     def _prepare_cands(
         self, session_id: str, prompt: str, need: Need, tier: Tier
-    ) -> tuple[list[Any], list[Any], list[Any]]:
+    ) -> tuple[list[Any], list[Any], list[Any], Need]:
         bench = getattr(self.config, "benchmark", None)
         ttl = max(2 * getattr(bench, "interval_s", 1800.0), 3600.0) if bench else 3600.0
         p_roles = getattr(bench, "promote_roles", []) if bench else []
@@ -130,16 +131,16 @@ class Router:
         )
         sess = self.store.get_session(session_id) or {}
         wd = Path(str(sess["workdir"])) if sess.get("workdir") else None
-        cands, eligible, _ = select_candidates(
+        cands, eligible, _, eff_need = select_candidates(
             need, prompt, tier, specs, roles, self.config, self._usable, workdir=wd
         )
-        return cands, eligible, specs
+        return cands, eligible, specs, eff_need
 
     async def _turn_leased(
         self, session_id: str, prompt: str, need: Need, on_event: OnEvent | None, run_id: str | None
     ) -> Reply:
         tier = self._resolve_tier(need, prompt)
-        cands, eligible, specs = self._prepare_cands(session_id, prompt, need, tier)
+        cands, eligible, specs, eff_need = self._prepare_cands(session_id, prompt, need, tier)
         if not cands:
             raise NoExecutorAvailable(retry_at=self.quota.earliest_available(eligible))
         assistant_idx = self._append_user(session_id, prompt)
@@ -155,9 +156,11 @@ class Router:
                     text=f"attempt {idx}/{len(attempts)}: {spec.id} ({spec.model})",
                 ),
             )
-            result, resumed = await self._attempt(session_id, spec, need, prompt, failed, on_event)
+            result, resumed = await self._attempt(
+                session_id, spec, eff_need, prompt, failed, on_event
+            )
 
-            sole = self._sole_usable(spec, need, tier, specs=specs)
+            sole = self._sole_usable(spec, eff_need, tier, specs=specs)
             self.quota.record(
                 spec,
                 result,
@@ -169,7 +172,7 @@ class Router:
             )
             if result.stop == Stop.DONE:
                 return await self._finish(
-                    session_id, spec, result, failed, assistant_idx, resumed, on_event, need
+                    session_id, spec, result, failed, assistant_idx, resumed, on_event, eff_need
                 )
             failed.append(spec.id)
             self._emit(on_event, Event(kind="status", text=f"{spec.id}: {result.stop} → next"))
@@ -249,6 +252,10 @@ class Router:
             need.capability in spec.capabilities
             and (need.avoid_family is None or spec.family != need.avoid_family)
             and spec.id not in need.exclude
+            and (
+                need.executor_id == spec.id
+                or skill_allowed(spec, need.skills, self.config.skill_routing.aliases)
+            )
         )
 
     async def _finish(

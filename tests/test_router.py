@@ -691,6 +691,20 @@ def test_router_uses_promoted_executor_and_falls_back_when_circuited_out(tmp_pat
     assert rep3.executor_id == "workbuddy"
 
 
+def test_sole_usable_respects_hard_skill_gates() -> None:
+    """A skill-locked model is not an alternative for an unrelated need."""
+    general = FakeExecutor(cli_spec("general"), [])
+    specialist_spec = cli_spec("php-only").model_copy(update={"only_skills": frozenset({"php"})})
+    specialist = FakeExecutor(specialist_spec, [])
+    router, _, _ = make_router({"general": general, "php-only": specialist})
+
+    py_need = Need(capability=Capability.CODE, skills=("py",))
+    assert router._sole_usable(general.spec, py_need, Tier.MEDIUM)
+
+    php_need = Need(capability=Capability.CODE, skills=("php",))
+    assert not router._sole_usable(general.spec, php_need, Tier.MEDIUM)
+
+
 def test_sole_usable_ignores_disabled_and_circuited_out_executors(tmp_path: Path) -> None:
     from onechat.config import ExecutorSpec
     from onechat.contracts import Capability, CostClass, Stop, Tier

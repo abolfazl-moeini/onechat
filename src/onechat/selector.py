@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from .config import TierPolicy
 from .contracts import Capability, CostClass, ExecutorSpec, Tier
-from .scoring import SkillRoutingConfig, score_candidate
+from .scoring import SkillRoutingConfig, score_candidate, skill_allowed
 
 _BENCHMARK_RE = re.compile(r"\b(?:deepswe|automationbench)\b", re.IGNORECASE)
 
@@ -66,12 +66,14 @@ def resolve_tier(need: Need, prompt: str, policy: TierPolicy) -> Tier:
     lowered = prompt.lower()
     if need.task_kind and need.task_kind in policy.by_task_kind:
         tier = policy.by_task_kind[need.task_kind]
-    elif any(k in lowered for k in policy.high_keywords):
-        tier = Tier.HIGH
     elif len(prompt) < 200 and "```" not in prompt:
         tier = Tier.LOW
     else:
         tier = policy.chat_default
+    if any(k.lower() in lowered for k in policy.high_keywords):
+        tier = Tier(max(tier, int(Tier.HIGH)))
+    if any(k.lower() in lowered for k in policy.max_keywords):
+        tier = Tier.MAX
     if need.failures and policy.escalate_every > 0:
         tier = Tier(min(tier + need.failures // policy.escalate_every, int(Tier.MAX)))
     return clamp_tier(tier, prompt, policy)
@@ -98,6 +100,7 @@ def order_candidates(
     def cost_allowed(s: ExecutorSpec) -> bool:
         return s.cost != CostClass.PAID or policy.allow_paid
 
+    aliases = skill_cfg.aliases if skill_cfg else None
     if need.executor_id:
         pinned = [
             s
@@ -111,10 +114,14 @@ def order_candidates(
         if not need.allow_fallback:
             return pinned
         if pinned:
-            rest = [s for s in _filtered(need, tier, specs, usable, policy) if s.id != pinned[0].id]
+            rest = [
+                s
+                for s in _filtered(need, tier, specs, usable, policy, aliases)
+                if s.id != pinned[0].id
+            ]
             sorted_r = _sort_candidates(rest, need, tier, policy, roles, skill_cfg, model_scores)
             return [pinned[0], *[s for s in sorted_r if s.id != pinned[0].id]]
-    filtered = _filtered(need, tier, specs, usable, policy)
+    filtered = _filtered(need, tier, specs, usable, policy, aliases)
     return _sort_candidates(filtered, need, tier, policy, roles, skill_cfg, model_scores)
 
 
@@ -240,6 +247,7 @@ def _filtered(
     specs: list[ExecutorSpec],
     usable: Callable[[ExecutorSpec], bool],
     policy: TierPolicy,
+    aliases: dict[str, str] | None = None,
 ) -> list[ExecutorSpec]:
     wanted_capability = need.capability
     base = [
@@ -251,6 +259,7 @@ def _filtered(
         and s.id not in need.exclude
         and (s.cost != CostClass.PAID or policy.allow_paid)
         and s.tier >= tier
+        and skill_allowed(s, need.skills, aliases)
     ]
     if need.avoid_family is not None:
         avoided = [s for s in base if s.family != need.avoid_family]

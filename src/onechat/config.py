@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .contracts import Capability, CostClass, ExecutorSpec, Tier
 from .scoring import SkillRoutingConfig
@@ -68,6 +68,7 @@ class TierPolicy(BaseModel):
             "root cause",
         ]
     )
+    max_keywords: list[str] = Field(default_factory=list)
     escalate_every: int = 2
     cost_order: list[CostClass] = Field(
         default_factory=lambda: [CostClass.FREE, CostClass.SUBSCRIPTION, CostClass.PAID]
@@ -75,6 +76,18 @@ class TierPolicy(BaseModel):
     allow_paid: bool = False
     min_tier: Tier = Tier.LOW
     max_tier: Tier = Tier.MAX
+
+    @field_validator("high_keywords", "max_keywords", mode="before")
+    @classmethod
+    def _normalize_keywords(cls, v: object) -> list[str]:
+        """Match prompts case-insensitively and accept comma-separated config strings."""
+        if v is None:
+            return []
+        if isinstance(v, str):
+            return [item.strip().lower() for item in v.split(",") if item.strip()]
+        if isinstance(v, (list, tuple, set, frozenset)):
+            return [str(item).strip().lower() for item in v if str(item).strip()]
+        raise ValueError("high_keywords/max_keywords must be a list or comma-separated string")
 
 
 class CooldownPolicy(BaseModel):

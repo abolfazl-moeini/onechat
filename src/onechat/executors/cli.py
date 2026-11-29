@@ -32,14 +32,29 @@ _QUOTA_RE = re.compile(
 _STDIN_SWITCH_CHARS = 32768
 
 
-def _effort_flags(profile: CliProfile, prompt: str) -> list[str]:
-    effort = "high" if is_high_effort_benchmark(prompt) else "medium"
+def _effort_flags(profile: CliProfile, prompt: str, spec: ExecutorSpec | None = None) -> list[str]:
+    effort = (
+        spec.reasoning_effort
+        if spec and spec.reasoning_effort
+        else ("high" if is_high_effort_benchmark(prompt) else "medium")
+    )
     bin_name = Path(profile.binary).name.lower()
     if profile.name == "codex" or bin_name == "codex":
         return ["-c", f'model_reasoning_effort="{effort}"']
     if profile.name in ("claude", "agy") or bin_name in ("claude", "agy"):
         return ["--effort", effort]
     return []
+
+
+def _resolved_model(profile: CliProfile, spec: ExecutorSpec) -> str:
+    bin_name = Path(profile.binary).name.lower()
+    if (
+        (profile.name == "opencode" or bin_name == "opencode")
+        and spec.reasoning_effort
+        and "#" not in spec.model
+    ):
+        return f"{spec.model}#{spec.reasoning_effort}"
+    return spec.model
 
 
 def build_argv(
@@ -50,14 +65,14 @@ def build_argv(
     template = profile.resume if req.native_session_id else profile.new
     resolved_workdir = str(Path(req.workdir).expanduser().resolve())
     values = {
-        "model": spec.model,
+        "model": _resolved_model(profile, spec),
         "session_id": req.native_session_id or "",
         "prompt": req.prompt,
         "workdir": resolved_workdir,
     }
     via_stdin = profile.prompt_via == "stdin"
     flag_like = req.prompt.startswith("-")
-    effort_args = _effort_flags(profile, req.prompt)
+    effort_args = _effort_flags(profile, req.prompt, spec)
     has_effort = any(
         "model_reasoning_effort" in a or "--effort" in a for a in (*template, *profile.auto)
     )

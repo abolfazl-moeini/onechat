@@ -7,7 +7,7 @@ from enum import IntEnum, StrEnum
 from pathlib import Path
 from typing import Literal, Protocol
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class Tier(IntEnum):
@@ -50,6 +50,9 @@ class ExecutorSpec(BaseModel):
     model: str
     model_key: str | None = None
     scores: dict[str, float] = Field(default_factory=dict)
+    only_skills: frozenset[str] = Field(default_factory=frozenset)
+    exclude_skills: frozenset[str] = Field(default_factory=frozenset)
+    reasoning_effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
     tier: Tier
     capabilities: frozenset[Capability] = Field(default_factory=frozenset)
     cost: CostClass
@@ -63,6 +66,17 @@ class ExecutorSpec(BaseModel):
     input_cost_per_m: float | None = None  # USD per 1M input tokens (paid accounting)
     output_cost_per_m: float | None = None  # USD per 1M output tokens
     stream_usage: bool = True  # send stream_options={"include_usage": True} (T08/D14)
+
+    @field_validator("only_skills", "exclude_skills", mode="before")
+    @classmethod
+    def _coerce_skill_set(cls, v: object) -> frozenset[str]:
+        if v is None:
+            return frozenset()
+        if isinstance(v, (list, tuple, set, frozenset)):
+            return frozenset(str(x).strip().lower() for x in v if str(x).strip())
+        if isinstance(v, str):
+            return frozenset(str(x).strip().lower() for x in v.split(",") if str(x).strip())
+        raise ValueError("only_skills/exclude_skills must be a list or comma-separated string")
 
     @model_validator(mode="after")
     def _validate_shape(self) -> ExecutorSpec:

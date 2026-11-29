@@ -38,6 +38,18 @@ CANONICAL_ALIASES: dict[str, str] = {
     "code-review": "code-review",
     "architecture": "architecture",
     "arch": "architecture",
+    "swe": "architecture",
+    "software-engineering": "architecture",
+    "php": "php",
+    "wordpress": "wordpress",
+    "wp": "wordpress",
+    "sql": "sql",
+    "mysql": "sql",
+    "postgres": "sql",
+    "postgresql": "sql",
+    "sqlite": "sql",
+    "react": "react",
+    "nextjs": "react",
 }
 
 DEFAULT_EXTENSIONS: dict[str, str] = {
@@ -53,6 +65,8 @@ DEFAULT_EXTENSIONS: dict[str, str] = {
     ".sh": "sh",
     ".css": "css",
     ".scss": "css",
+    ".php": "php",
+    ".sql": "sql",
 }
 
 DEFAULT_MARKERS: dict[str, str] = {
@@ -61,6 +75,8 @@ DEFAULT_MARKERS: dict[str, str] = {
     "tsconfig.json": "ts",
     "pyproject.toml": "py",
     "go.mod": "golang",
+    "composer.json": "php",
+    "wp-config.php": "wordpress",
 }
 
 STRUCTURAL_TASKS: frozenset[str] = frozenset(
@@ -77,6 +93,7 @@ class SkillRoutingConfig(BaseModel):
     role_bonus: float = 5.0
     benchmark_bonus: float = 5.0
     auto_detect: bool = True
+    detect_on_structural: bool = False
     aliases: dict[str, str] = Field(default_factory=dict)
     extension_skills: dict[str, str] = Field(default_factory=dict)
     marker_skills: dict[str, str] = Field(default_factory=dict)
@@ -138,6 +155,25 @@ def resolve_model_scores(
     return resolved
 
 
+def skill_allowed(
+    spec: ExecutorSpec,
+    skills: tuple[str, ...],
+    aliases: dict[str, str] | None = None,
+) -> bool:
+    """Return True iff spec's hard only_skills / exclude_skills constraints allow skills."""
+    if not spec.only_skills and not spec.exclude_skills:
+        return True
+    canon_skills = {canonicalize_skill(sk, aliases) for sk in skills}
+    if spec.exclude_skills:
+        canon_excl = {canonicalize_skill(sk, aliases) for sk in spec.exclude_skills}
+        if canon_skills & canon_excl:
+            return False
+    if spec.only_skills:
+        canon_only = {canonicalize_skill(sk, aliases) for sk in spec.only_skills}
+        return bool(canon_skills and (canon_skills & canon_only))
+    return True
+
+
 def detect_skills(
     prompt: str = "",
     task_kind: str | None = None,
@@ -145,9 +181,9 @@ def detect_skills(
     cfg: SkillRoutingConfig | None = None,
 ) -> tuple[str, ...]:
     """Detect required skills from code blocks, extensions, keywords, and workdir markers."""
-    if task_kind and task_kind.lower() in STRUCTURAL_TASKS:
-        return ()
     c = cfg or SkillRoutingConfig()
+    if task_kind and task_kind.lower() in STRUCTURAL_TASKS and not c.detect_on_structural:
+        return ()
     found: set[str] = set()
     for lang in re.findall(r"```([a-zA-Z0-9_\-]+)", prompt):
         found.add(canonicalize_skill(lang, c.aliases))
