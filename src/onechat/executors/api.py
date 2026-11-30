@@ -23,10 +23,11 @@ import openai
 
 from ..contracts import Event, ExecutorSpec, OnEvent, Stop, TurnRequest, TurnResult
 from ..quota import parse_retry_after
-from ..redact import make_redactor, redact
+from ..redact import redact
 
 _GROQ_DURATION_RE = re.compile(r"(\d+(?:\.\d+)?)(h|ms|m|s)")  # longest unit first: ms before m
 _UNIT_SECONDS = {"h": 3600.0, "m": 60.0, "s": 1.0, "ms": 0.001}
+MAX_API_TEXT_CHARS = 4 * 1024 * 1024
 
 
 def default_openai_factory(spec: ExecutorSpec) -> object:
@@ -79,9 +80,25 @@ class ApiExecutor:
         self._client: object | None = None
         self._loop_ref: weakref.ref | None = None
         self._key_hash: str = ""
-        self._redact = (
-            make_redactor([spec.api_key_env]) if spec.api_key_env else redact
-        )  # Plan 02 §9: mask the configured key value in every error text
+        self._key_snapshots: set[str] = set()
+        self._stale_clients: list[object] = []
+        self._remember_key()
+        self._redact = self._make_redactor()
+
+    def _remember_key(self) -> None:
+        key = os.environ.get(self.spec.api_key_env or "") or ""
+        if key:
+            self._key_snapshots.add(key)
+
+    def _make_redactor(self) -> Callable[[str], str]:
+        def _redact_text(text: str) -> str:
+            out = redact(text)
+            for value in self._key_snapshots:
+                if len(value) >= 8:
+                    out = out.replace(value, "[REDACTED]")
+            return out
+
+        return _redact_text
 
     def available(self) -> bool:
         return bool(os.environ.get(self.spec.api_key_env or ""))
@@ -96,9 +113,13 @@ class ApiExecutor:
         except RuntimeError:
             loop, new_ref = None, None
         same_loop = loop is not None and old_ref is not None and old_ref() is loop
+        self._remember_key()
         key_hash = self._current_key_hash()
         if self._client is None or not same_loop or self._key_hash != key_hash:
+            if self._client is not None:
+                self._stale_clients.append(self._client)
             self._client = self._client_factory(self.spec)
+            self._redact = self._make_redactor()
         self._loop_ref = new_ref
         self._key_hash = key_hash
         return self._client
@@ -144,8 +165,8 @@ class ApiExecutor:
         completions = client.chat.completions  # type: ignore[attr-defined]
         try:
             return await completions.create(**self._request_kwargs(req, True))  # type: ignore[attr-defined]
-        except openai.BadRequestError:
-            if not self.spec.stream_usage:
+        except openai.BadRequestError as exc:
+            if not self.spec.stream_usage or "stream_options" not in str(exc).lower():
                 raise
             retry_kwargs = self._request_kwargs(req, False)
             return await completions.create(**retry_kwargs)  # type: ignore[attr-defined]
@@ -159,23 +180,30 @@ class ApiExecutor:
         self, stream: object, on_event: OnEvent | None, start: float, req: TurnRequest
     ) -> TurnResult:
         texts: list[str] = []
+        text_chars = 0
         input_tokens = output_tokens = 0
         cost_usd: float | None = None
-        async for chunk in stream:  # type: ignore[union-attr]
-            choices = getattr(chunk, "choices", None) or []
-            if choices:
-                delta_obj = getattr(choices[0], "delta", None)
-                delta = getattr(delta_obj, "content", None) if delta_obj is not None else None
-                if delta:
-                    texts.append(delta)
-                    if on_event:
-                        with contextlib.suppress(Exception):
-                            on_event(Event(kind="text", text=delta))
-            usage = getattr(chunk, "usage", None)
-            if usage is not None:
-                input_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
-                output_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
-                cost_usd = getattr(usage, "cost", None)
+        try:
+            async for chunk in stream:  # type: ignore[union-attr]
+                choices = getattr(chunk, "choices", None) or []
+                if choices:
+                    delta_obj = getattr(choices[0], "delta", None)
+                    delta = getattr(delta_obj, "content", None) if delta_obj is not None else None
+                    if delta and text_chars < MAX_API_TEXT_CHARS:
+                        texts.append(delta)
+                        text_chars += len(delta)
+                        if on_event:
+                            with contextlib.suppress(Exception):
+                                on_event(Event(kind="text", text=delta))
+                usage = getattr(chunk, "usage", None)
+                if usage is not None:
+                    input_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
+                    output_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
+                    cost_usd = getattr(usage, "cost", None)
+        except openai.OpenAIError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - preserve partial text/usage
+            return self._error(exc, start, text="".join(texts))
         text = "".join(texts)
         if not text:
             return self._error(RuntimeError("empty stream: no content chunks"), start)
@@ -201,13 +229,17 @@ class ApiExecutor:
         return input_tokens / 1e6 * in_rate + output_tokens / 1e6 * out_rate
 
     async def aclose(self) -> None:
-        client = self._client
+        clients = (
+            [self._client, *self._stale_clients] if self._client else list(self._stale_clients)
+        )
         self._client = None
-        if client is not None and hasattr(client, "close"):
-            with contextlib.suppress(Exception):
-                res = client.close()  # type: ignore[attr-defined]
-                if asyncio.iscoroutine(res):
-                    await res
+        self._stale_clients.clear()
+        for client in clients:
+            if client is not None and hasattr(client, "close"):
+                with contextlib.suppress(Exception):
+                    res = client.close()  # type: ignore[attr-defined]
+                    if asyncio.iscoroutine(res):
+                        await res
 
     def _quota(self, exc: Exception, start: float) -> TurnResult:
         headers = getattr(getattr(exc, "response", None), "headers", {}) or {}
@@ -226,8 +258,8 @@ class ApiExecutor:
             if not raw:
                 continue
             seconds = _duration_header_seconds(str(raw))
-            if seconds is not None:
-                return max(1, math.ceil(seconds))
+            if seconds is not None and math.isfinite(seconds):
+                return min(max(1, math.ceil(seconds)), 30 * 86400)
         return None
 
     def _auth(self, exc: Exception, start: float, text: str = "") -> TurnResult:

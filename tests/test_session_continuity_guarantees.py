@@ -161,7 +161,7 @@ def test_failover_handoff_brief_continuity(tmp_path: Path) -> None:
     assert "exec-a" in reply2.switched_from
     # Check that handoff brief sent to exec-b contains prior context
     assert len(b.requests) == 1
-    assert "secret code is 9876" in b.requests[0].prompt or "<asf-handoff>" in b.requests[0].prompt
+    assert "secret code is 9876" in b.requests[0].prompt
 
 
 def test_stale_native_session_recovered_fresh(tmp_path: Path) -> None:

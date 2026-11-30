@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from ..contracts import Event, Usage
 from ..redact import redact
-from .parser_formats import Parsed, _dict_or, _safe_int, _safe_json, _tool_target
+from .parser_formats import Parsed, _dict_or, _safe_cost, _safe_int, _safe_json, _tool_target
 
 
 class CodexFamily:
@@ -14,7 +14,9 @@ class CodexFamily:
         self.texts: list[str] = []
         self.events: list[Event] = []
         self.errors: list[str] = []
+        self.warnings: list[str] = []
         self.session_id: str | None = None
+        self._saw_completed = False
         self._input = 0
         self._output = 0
 
@@ -33,10 +35,12 @@ class CodexFamily:
         elif kind == "item.completed":
             self._item(data)
         elif kind == "error":
-            self.errors.append(str(data.get("message") or data.get("error") or "stream error"))
+            # Reconnect/deprecation notices are warnings unless no turn completes.
+            self.warnings.append(str(data.get("message") or data.get("error") or "stream error"))
         elif kind == "turn.failed":
             self._turn_failed(data)
         elif kind == "turn.completed":
+            self._saw_completed = True
             usage = _dict_or(data.get("usage"))
             self._input += _safe_int(usage.get("input_tokens"))
             self._output += _safe_int(usage.get("output_tokens"))
@@ -63,16 +67,16 @@ class CodexFamily:
                 Event(kind="tool", text=f"tool: {label} {payload.get('server') or ''}".strip())
             )
         elif item_type == "file_change":
-            changes = payload.get("changes") or []
+            changes = payload.get("changes")
             first = ""
-            if changes and isinstance(changes[0], dict):
+            if isinstance(changes, list) and changes and isinstance(changes[0], dict):
                 first = str(changes[0].get("path") or "")
             text = f"tool: file_change {redact(first)}".strip()
             self.events.append(Event(kind="tool", text=text))
         elif item_type in ("todo_list", "web_search"):
             self.events.append(Event(kind="tool", text=f"tool: {item_type}"))
         elif item_type == "error":
-            self.errors.append(str(payload.get("message") or "item error"))
+            self.warnings.append(str(payload.get("message") or "item error"))
 
     def _command(self, payload: dict) -> None:
         if str(payload.get("status") or "") == "declined":  # healthy: policy said no
@@ -82,11 +86,14 @@ class CodexFamily:
             self.events.append(Event(kind="tool", text=f"tool: command{target}"))
 
     def finalize(self) -> Parsed:
+        errors = list(self.errors)
+        if not self._saw_completed:
+            errors.extend(self.warnings)
         out = Parsed(
             text="\n".join(self.texts),
             session_id=self.session_id,
             usage=Usage(input_tokens=self._input, output_tokens=self._output),
-            error="; ".join(self.errors) or None,
+            error="; ".join(errors) or None,
             events=self.events,
         )
         if out.text == "" and out.error is None and not any(e.kind == "tool" for e in out.events):
@@ -184,9 +191,9 @@ class OpencodeFamily:
     def _tokens(self, tokens: dict) -> None:
         self._input += _safe_int(tokens.get("input"))
         self._output += _safe_int(tokens.get("output"))
-        cost = tokens.get("cost")
-        if isinstance(cost, (int, float)):
-            self._cost = (self._cost or 0.0) + float(cost)
+        cost = _safe_cost(tokens.get("cost"))
+        if cost is not None:
+            self._cost = (self._cost or 0.0) + cost
 
     def _extract_err_text(self, err: object) -> str:
         if isinstance(err, str):
@@ -203,8 +210,7 @@ class OpencodeFamily:
 
     def finalize(self) -> Parsed:
         errs = list(self.errors)
-        has_progress = bool(self.texts or any(e.kind == "tool" for e in self.events))
-        if not has_progress and self._retry_errors:
+        if not self.texts and self._retry_errors:
             errs.extend(self._retry_errors)
         out = Parsed(
             text="\n".join(self.texts),
@@ -213,6 +219,6 @@ class OpencodeFamily:
             error="; ".join(errs) or None,
             events=self.events,
         )
-        if out.text == "" and out.error is None:
+        if out.text == "" and out.error is None and not any(e.kind == "tool" for e in out.events):
             out.error = "no text part in opencode stream"
         return out

@@ -29,7 +29,13 @@ def slash_command(
     if command == "/exit":
         return command, current_tier, current_executor, sess, last_executor, True
     if command == "/tier":
-        current_tier = argument or "auto"
+        candidate = argument or "auto"
+        try:
+            coerce_tier(candidate)
+        except ValueError as exc:
+            typer.echo(f"[error] {exc}")
+            return command, current_tier, current_executor, sess, last_executor, False
+        current_tier = candidate
         typer.echo(f"tier: {current_tier}")
     elif command == "/use":
         current_executor = argument or None
@@ -85,12 +91,11 @@ def run_chat_turn(
     capability: str,
     last_executor: str | None,
 ) -> str | None:
-    streamed = False
+    streamed_text: list[str] = []
 
     def on_event(event: Any) -> None:
-        nonlocal streamed
         if event.kind == "text":
-            streamed = True
+            streamed_text.append(event.text)
             typer.echo(event.text, nl=False)
         else:
             typer.echo(f"\n{event.text}")
@@ -106,9 +111,11 @@ def run_chat_turn(
     except (NoExecutorAvailable, SessionBusy, ValueError) as exc:
         typer.echo(f"[error] {exc}")
         return last_executor
-    if streamed:
+    if streamed_text:
         typer.echo()
         typer.echo(f"{reply.executor_id} {reply.stop.value}")
+        if "".join(streamed_text).strip() != reply.text.strip():
+            typer.echo(reply.text)
     else:
         switched = f" (switched: {', '.join(reply.switched_from)})" if reply.switched_from else ""
         typer.echo(f"{reply.executor_id} {reply.stop.value}{switched}")

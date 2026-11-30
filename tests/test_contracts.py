@@ -100,3 +100,17 @@ def test_skill_gates_are_normalized_and_invalid_types_fail_loudly() -> None:
     # A malformed mapping must not silently disable a hard gate (fail-open).
     with pytest.raises(ValidationError, match="only_skills"):
         ExecutorSpec(**cli_spec(only_skills={"php": True}))
+    with pytest.raises(ValidationError, match="only_skills"):
+        ExecutorSpec(**cli_spec(only_skills=None))
+    with pytest.raises(ValidationError, match="only_skills"):
+        ExecutorSpec(**cli_spec(only_skills="   "))
+
+
+def test_unknown_executor_fields_are_rejected() -> None:
+    with pytest.raises(ValidationError, match="only_skill"):
+        ExecutorSpec(**cli_spec(only_skill=["php"]))
+
+
+def test_api_executor_rejects_reasoning_effort() -> None:
+    with pytest.raises(ValidationError, match="reasoning_effort"):
+        ExecutorSpec(**api_spec(reasoning_effort="high"))

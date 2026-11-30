@@ -4,7 +4,8 @@ name: claude
 binary: claude
 new:    ["-p", "{prompt}", "--output-format", "stream-json", "--verbose", "--model", "{model}", "{auto}"]
 resume: ["-p", "{prompt}", "--resume", "{session_id}", "--output-format", "stream-json", "--verbose", "--model", "{model}", "{auto}"]
-auto:   ["--permission-mode", "bypassPermissions"]
+auto:   []
+unsafe_auto: ["--permission-mode", "bypassPermissions"]
 prompt_via: argv
 parser: claude_stream_json
 quota_patterns: ["usage limit", "rate limit", "http 429", "insufficient_quota"]

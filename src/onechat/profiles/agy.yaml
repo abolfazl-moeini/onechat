@@ -4,7 +4,8 @@ name: agy
 binary: agy
 new:    ["-p", "{prompt}", "--add-dir", "{workdir}", "--output-format", "stream-json", "--model", "{model}", "{auto}"]
 resume: ["-p", "{prompt}", "--conversation", "{session_id}", "--add-dir", "{workdir}", "--output-format", "stream-json", "--model", "{model}", "{auto}"]
-auto:   ["--dangerously-skip-permissions", "--mode", "accept-edits"]
+auto:   []
+unsafe_auto: ["--dangerously-skip-permissions", "--mode", "accept-edits"]
 prompt_via: argv
 parser: agy_stream_json
 quota_patterns: ["usage limit", "http 429", "rate limit", "quota"]

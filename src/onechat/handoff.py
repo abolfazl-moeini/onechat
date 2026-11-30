@@ -18,11 +18,25 @@ BRIEF_HEADER = (
     "You are continuing a conversation started by another assistant. "
     "Continue seamlessly; do not mention the switch.\n"
 )
+BRIEF_FOOTER = "</asf-handoff>\n\n"
+
+
+def _escape_context(text: str) -> str:
+    """Keep untrusted transcript content from closing/opening the handoff boundary."""
+    return text.replace("</asf-handoff>", "&lt;/asf-handoff&gt;").replace(
+        "<asf-handoff>", "&lt;asf-handoff&gt;"
+    )
+
+
+def _fit_context(body: str, cfg: HandoffConfig, *, keep_tail: bool = False) -> str:
+    budget = cfg.brief_max_chars - len(BRIEF_HEADER) - len(BRIEF_FOOTER)
+    budget = max(budget, 0)
+    return body[-budget:] if keep_tail else body[:budget]
 
 
 def _format_turn(t: dict[str, Any], max_chars: int) -> str:
     role = t.get("role", "user")
-    text = str(t.get("text", ""))[:max_chars]
+    text = _escape_context(str(t.get("text", ""))[:max_chars])
     return f"[{role}] {text}"
 
 
@@ -32,7 +46,7 @@ def _turns_block(turns: list[dict[str, Any]], cfg: HandoffConfig) -> str:
 
 def _bounded_summary(session: dict[str, Any], cfg: HandoffConfig) -> str:
     """Summary truncated to half the brief budget (T11) — '(none)' when absent."""
-    summary = str(session.get("summary") or "")
+    summary = _escape_context(str(session.get("summary") or ""))
     if not summary:
         return "(none)"
     return summary[: cfg.brief_max_chars // 2]
@@ -49,24 +63,29 @@ def handoff_brief(
     """Full continuation brief: summary + recent turns + git state + optional note + prompt."""
     recent = _bounded_recent(session, turns, git, cfg)
     summary = _bounded_summary(session, cfg)
-    parts = [
-        BRIEF_HEADER,
-        f"Working directory: {session.get('workdir', '')}\n",
-        "Summary of earlier conversation:\n",
-        f"{summary}\n",
-        "Recent turns, oldest first:\n",
-        f"{_turns_block(recent, cfg) or '(none)'}\n",
-        "Workspace state:\n",
-        f"{git or '(not a git repo)'}\n",
-    ]
-    if interrupted:
-        parts.append(
-            "The previous assistant was interrupted mid-task. Inspect the workspace "
-            "(git status/diff) and finish the task.\n"
-        )
-    parts.append("</asf-handoff>\n\n")
-    parts.append(prompt)
-    return "".join(parts)
+
+    def build(recent_turns: list[dict[str, Any]]) -> str:
+        parts = [
+            f"Working directory: {_escape_context(str(session.get('workdir', '')))}\n",
+            "Summary of earlier conversation:\n",
+            f"{summary}\n",
+            "Recent turns, oldest first:\n",
+            f"{_turns_block(recent_turns, cfg) or '(none)'}\n",
+            "Workspace state:\n",
+            f"{_escape_context(git) or '(not a git repo)'}\n",
+        ]
+        if interrupted:
+            parts.append(
+                "The previous assistant was interrupted mid-task. Inspect the workspace "
+                "(git status/diff) and finish the task.\n"
+            )
+        return "".join(parts)
+
+    budget = cfg.brief_max_chars - len(BRIEF_HEADER) - len(BRIEF_FOOTER)
+    while len(recent) > 1 and len(build(recent)) > budget:
+        recent = recent[1:]
+    body = _fit_context(build(recent), cfg)
+    return f"{BRIEF_HEADER}{body}{BRIEF_FOOTER}{prompt}"
 
 
 def _bounded_recent(
@@ -102,14 +121,18 @@ def delta_brief(missed: list[dict[str, Any]], git: str, cfg: HandoffConfig) -> s
     if len(block) > cfg.brief_max_chars:
         block = block[-cfg.brief_max_chars :]
     parts = [
-        BRIEF_HEADER,
         "Turns handled while you were away, oldest first:\n",
         f"{block or '(none)'}\n",
         "Workspace state:\n",
-        f"{git or '(not a git repo)'}\n",
-        "</asf-handoff>\n\n",
+        f"{_escape_context(git) or '(not a git repo)'}\n",
     ]
-    return "".join(parts)
+    body = _fit_context("".join(parts), cfg, keep_tail=True)
+    return f"{BRIEF_HEADER}{body}{BRIEF_FOOTER}"
+
+
+def _full_turns_block(turns: list[dict[str, Any]]) -> str:
+    """Unabridged turn text for compaction: never mark unseen content summarized."""
+    return "\n".join(f"[{t.get('role', 'user')}] {t.get('text', '')}" for t in turns)
 
 
 def _summary_upto(session: dict[str, Any]) -> int:
@@ -130,25 +153,29 @@ def api_messages(
     """OpenAI-style history (T11): summary + turns AFTER summary_upto, newest-first kept
     within brief_max_chars; the current prompt is always the final user message."""
     upto = _summary_upto(session)
-    budget = max(cfg.brief_max_chars - len(prompt) - 50, 500)
+    budget = max(cfg.brief_max_chars - len(prompt), 0)
     history: list[Message] = []
+    remaining = budget
     if session.get("summary"):
         header = f"Summary of earlier conversation:\n{_bounded_summary(session, cfg)}"
+        header = header[:remaining]
+        remaining -= len(header)
         history.append(Message(role="system", content=header))
     body = [t for t in turns if int(t.get("idx", 0)) > upto]
-    body_budget = budget - (len(history[0].content) if history else 0)
-    chosen: list[dict[str, Any]] = []
-    used = 0
+    chosen: list[Message] = []
     for t in reversed(body):
-        cost = min(len(str(t.get("text", ""))), cfg.turn_max_chars)
-        if used + cost > body_budget and chosen:
-            break
-        chosen.append(t)
-        used += cost
-    chosen.reverse()
-    for t in chosen:
+        text = _escape_context(str(t.get("text", ""))[: cfg.turn_max_chars])
+        if not text:
+            continue
+        if len(text) > remaining:
+            if not chosen and remaining > 0:
+                text = text[:remaining]
+            else:
+                break
         role = "assistant" if t.get("role") == "assistant" else "user"
-        history.append(Message(role=role, content=str(t.get("text", ""))[: cfg.turn_max_chars]))
+        chosen.append(Message(role=role, content=text))
+        remaining -= len(text)
+    history.extend(reversed(chosen))
     history.append(Message(role="user", content=prompt))
     return history
 
@@ -171,6 +198,21 @@ async def maybe_compact(
     total_chars = sum(len(str(t.get("text", ""))) for t in old)
     if total_chars <= cfg.compact_threshold_chars:
         return None
+    # Summarize a bounded prefix but advance only over turns fully sent to the summarizer.
+    cap = max(cfg.compact_threshold_chars, cfg.brief_max_chars)
+    batch: list[dict[str, Any]] = []
+    used = 0
+    for turn in old:
+        size = len(str(turn.get("text", "")))
+        if batch and used + size > cap:
+            break
+        batch.append(turn)
+        used += size
+    if not batch:
+        return None
     previous = str(session.get("summary") or "")
-    summary = await summarize(previous + "\n" + _turns_block(old, cfg))
-    return summary, int(keep_from) - 1
+    summary = (await summarize(previous + "\n" + _full_turns_block(batch))).strip()
+    if not summary:
+        return None
+    last_idx = int(batch[-1]["idx"])
+    return summary[: cfg.brief_max_chars], last_idx

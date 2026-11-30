@@ -12,23 +12,28 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .contracts import Capability, CostClass, ExecutorSpec, Tier
 from .scoring import SkillRoutingConfig
 
 _PACKAGE_DIR = Path(__file__).resolve().parent
+_ENV_FILE_OWNED: dict[str, str] = {}
 
 
 class CliProfile(BaseModel):
     """How to drive one CLI family headlessly (template rules in Plan 02 §4)."""
+
+    model_config = ConfigDict(extra="forbid")
 
     name: str
     binary: str
     new: list[str]
     resume: list[str]
     auto: list[str] = Field(default_factory=list)
+    unsafe_auto: list[str] = Field(default_factory=list)
     prompt_via: Literal["argv", "stdin"] = "argv"
+    prompt_separator: bool = True
     parser: str
     quota_patterns: list[str] = Field(default_factory=list)
     auth_patterns: list[str] = Field(default_factory=list)
@@ -37,13 +42,17 @@ class CliProfile(BaseModel):
 
 
 class HandoffConfig(BaseModel):
-    recent_turns: int = 6
-    turn_max_chars: int = 4000
-    brief_max_chars: int = 24000
-    compact_threshold_chars: int = 30000
+    model_config = ConfigDict(extra="forbid")
+
+    recent_turns: int = Field(default=6, ge=0)
+    turn_max_chars: int = Field(default=4000, ge=1)
+    brief_max_chars: int = Field(default=24000, ge=500)
+    compact_threshold_chars: int = Field(default=30000, ge=1)
 
 
 class TierPolicy(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     by_task_kind: dict[str, Tier] = Field(
         default_factory=lambda: {
             "summarize": Tier.LOW,
@@ -89,9 +98,17 @@ class TierPolicy(BaseModel):
             return [str(item).strip().lower() for item in v if str(item).strip()]
         raise ValueError("high_keywords/max_keywords must be a list or comma-separated string")
 
+    @model_validator(mode="after")
+    def _validate_tier_bounds(self) -> TierPolicy:
+        if self.min_tier > self.max_tier:
+            raise ValueError("min_tier must be <= max_tier")
+        return self
+
 
 class CooldownPolicy(BaseModel):
     """Cooldown policy: immediate multi-hour failure caching + optional K1 rate gate."""
+
+    model_config = ConfigDict(extra="forbid")
 
     min_requests: int = Field(default=1, ge=1)
     failure_rate: float = Field(default=0.5, ge=0.0, le=1.0)
@@ -105,23 +122,29 @@ class CooldownPolicy(BaseModel):
 
 
 class BenchmarkTarget(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     executor_id: str
     model: str
     promoted_priority: int = 0
 
 
 class BenchmarkConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
     enabled: bool = True
     endpoint: str = "http://127.0.0.1:8789"
-    interval_s: int = 1800
-    max_latency_s: float = 15.0
-    timeout_s: float = 20.0
+    interval_s: int = Field(default=1800, ge=1)
+    max_latency_s: float = Field(default=15.0, gt=0)
+    timeout_s: float = Field(default=20.0, gt=0)
     promote_roles: list[str] = Field(default_factory=lambda: ["builder", "code"])
     selection_mode: Literal["order", "fastest"] = "order"
     targets: list[BenchmarkTarget] = Field(default_factory=list)
 
 
 class RouterConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     db_path: Path
     executors: list[ExecutorSpec] = Field(default_factory=list)
     profiles: dict[str, CliProfile] = Field(default_factory=dict)
@@ -153,10 +176,31 @@ class RouterConfig(BaseModel):
 
 def _read_yaml(path: Path) -> dict:
     with path.open(encoding="utf-8") as fh:
-        data = yaml.safe_load(fh) or {}
+        data = yaml.safe_load(fh)
+    if data is None:
+        return {}
     if not isinstance(data, dict):
         raise ValueError(f"{path} must contain a mapping")
     return data
+
+
+def _section(data: dict, key: str, source: Path) -> dict:
+    """Return a mapping section; reject malformed non-mapping values instead of dropping them."""
+    value = data.get(key)
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f"{source}: {key} must be a mapping")
+    return value
+
+
+def _executor_rows(data: dict, key: str, source: Path) -> list[dict]:
+    value = data.get(key, [])
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(row, dict) for row in value):
+        raise ValueError(f"{source}: {key} must be a list of mappings")
+    return value
 
 
 def _deep_merge(base: dict, override: dict) -> dict:
@@ -251,13 +295,26 @@ def _user_config_path(user_path: Path | None, home: Path) -> Path | None:
     return None
 
 
+def _strip_inline_comment(line: str) -> str:
+    quote: str | None = None
+    for idx, char in enumerate(line):
+        if char in "'\"":
+            if quote == char:
+                quote = None
+            elif quote is None:
+                quote = char
+        elif char == "#" and quote is None and (idx == 0 or line[idx - 1].isspace()):
+            return line[:idx].rstrip()
+    return line
+
+
 def _load_env_file(path: Path) -> None:
     if not path.is_file():
         return
     import re
 
     for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
+        line = _strip_inline_comment(line.strip())
         if not line or line.startswith("#"):
             continue
         if line.startswith("export "):
@@ -265,8 +322,10 @@ def _load_env_file(path: Path) -> None:
         match = re.match(r"^([A-Za-z_0-9]+)=(.*)$", line)
         if match:
             k, v = match.group(1), match.group(2).strip("\"'")
-            if k not in os.environ:
+            owned = _ENV_FILE_OWNED.get(k)
+            if k not in os.environ or os.environ[k] == owned:
                 os.environ[k] = v
+                _ENV_FILE_OWNED[k] = v
 
 
 def _load_all_profiles(home: Path) -> dict[str, CliProfile]:
@@ -289,6 +348,7 @@ def load_config(
     defaults_file = defaults_path or (_PACKAGE_DIR / "defaults.yaml")
     defaults_data = _read_yaml(defaults_file)
     user_file = _user_config_path(user_path, home)
+    user_source = user_file or Path("<auto>")
     user_data: dict = _read_yaml(user_file) if user_file is not None else {}
     data = _deep_merge(defaults_data, user_data)
     if (
@@ -298,11 +358,11 @@ def load_config(
     ):
         data["db_path"] = "~/.asf/asf.db"
     data["db_path"] = _expand_tilde(str(data.get("db_path", "~/.onechat/onechat.db")), home)
-    default_specs = _build_specs(defaults_data.get("executors", []), home)
+    default_specs = _build_specs(_executor_rows(defaults_data, "executors", defaults_file), home)
     _reject_duplicate_ids(default_specs, defaults_file)
     if "executors" in user_data:  # Plan 02 §3: executors merge by id, not replace
-        user_specs = _build_specs(user_data["executors"], home)
-        _reject_duplicate_ids(user_specs, user_file or Path("<auto>"))
+        user_specs = _build_specs(_executor_rows(user_data, "executors", user_source), home)
+        _reject_duplicate_ids(user_specs, user_source)
         executors = _merge_executors(default_specs, user_specs)
     else:
         executors = default_specs
@@ -310,14 +370,15 @@ def load_config(
         db_path=Path(data["db_path"]),
         executors=executors,
         profiles=_load_all_profiles(home),
-        handoff=HandoffConfig(**(data.get("handoff") or {})),
-        tier_policy=TierPolicy(**(data.get("tier_policy") or {})),
-        cooldown=CooldownPolicy(**(data.get("cooldown") or {})),
-        benchmark=BenchmarkConfig(**(data.get("benchmark") or {})),
-        skill_routing=SkillRoutingConfig(**(data.get("skill_routing") or {})),
-        model_scores=dict(data.get("model_scores") or {}),
+        handoff=HandoffConfig(**_section(data, "handoff", user_source)),
+        tier_policy=TierPolicy(**_section(data, "tier_policy", user_source)),
+        cooldown=CooldownPolicy(**_section(data, "cooldown", user_source)),
+        benchmark=BenchmarkConfig(**_section(data, "benchmark", user_source)),
+        skill_routing=SkillRoutingConfig(**_section(data, "skill_routing", user_source)),
+        model_scores=dict(_section(data, "model_scores", user_source)),
         roles=dict(
-            data.get("roles") or {"builder": "codex", "reviewer": "agy", "auditor": "workbuddy"}
+            _section(data, "roles", user_source)
+            or {"builder": "codex", "reviewer": "agy", "auditor": "workbuddy"}
         ),
         turn_timeout_s=int(data.get("turn_timeout_s", 600)),
         inactivity_timeout_s=int(data.get("inactivity_timeout_s", 180)),

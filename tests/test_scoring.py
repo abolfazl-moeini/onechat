@@ -36,11 +36,17 @@ def test_detect_skills_from_file_extensions():
     assert "css" in skills
 
 
-def test_detect_skills_skips_structural_tasks():
-    cfg = SkillRoutingConfig()
+def test_detect_skills_skips_structural_tasks_when_disabled():
+    cfg = SkillRoutingConfig(detect_on_structural=False)
     prompt = "Create a plan for typescript migration"
     skills = detect_skills(prompt=prompt, task_kind="plan", cfg=cfg)
     assert skills == ()
+
+
+def test_detect_skills_structural_tasks_are_detected_by_default():
+    """Hard-gate evidence must not disappear for plan/audit prompts."""
+    skills = detect_skills(prompt="Audit Plugin.php", task_kind="audit")
+    assert "php" in skills
 
 
 def test_detect_skills_from_workdir(tmp_path: Path):
@@ -167,3 +173,21 @@ def test_detect_skills_supports_php_wordpress_sql_react_and_structural_opt_in(
     assert "architecture" in detect_skills(
         prompt="Plan SWE architecture", task_kind="plan", cfg=cfg_struct
     )
+
+
+def test_short_aliases_and_alias_chains_are_detected_consistently() -> None:
+    skills = detect_skills(prompt="Fix JS and TS and PY and Go and WP and sh code")
+    assert {"js", "ts", "py", "golang", "wordpress", "sh"} <= set(skills)
+
+    assert canonicalize_skill("a", {"a": "b", "b": "javascript"}) == "js"
+    assert canonicalize_skill("loop", {"loop": "loop"}) == "loop"
+    assert canonicalize_skill("a", {"a": "b", "b": "a"}) == "a"
+
+
+def test_workdir_markers_merge_with_prompt_skills(tmp_path: Path) -> None:
+    (tmp_path / "composer.json").write_text("{}")
+    (tmp_path / "wp-config.php").write_text("<?php")
+    assert set(detect_skills(prompt="Fix Plugin.php", workdir=tmp_path)) == {
+        "php",
+        "wordpress",
+    }

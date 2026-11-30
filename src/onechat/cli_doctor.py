@@ -14,14 +14,16 @@ from .sdk import AsfClient
 from .selector import Need, order_candidates
 
 
-def run_doctor(client: AsfClient, echo: Callable[[str], None]) -> None:
+def run_doctor(client: AsfClient, echo: Callable[[str], None]) -> bool:
     """CLIs + versions vs docs/compat.md, key envs present, DB writable."""
     _print_cli_versions(client, echo)
     _print_api_keys(client, echo)
-    _print_executors(client, echo)
+    usable = _print_executors(client, echo)
     _print_benchmark_overrides(client, echo)
-    echo(f"db: {client.config.db_path} (writable: {_probe_writable(client.config.db_path)})")
+    writable = _probe_writable(client.config.db_path)
+    echo(f"db: {client.config.db_path} (writable: {writable})")
     echo(f"compat.md: {_compat_md_path() or 'NOT FOUND'}")
+    return usable and writable
 
 
 def _print_benchmark_overrides(client: AsfClient, echo: Callable[[str], None]) -> None:
@@ -63,10 +65,13 @@ def _print_api_keys(client: AsfClient, echo: Callable[[str], None]) -> None:
             echo(f"{spec.api_key_env}: {state}")
 
 
-def _print_executors(client: AsfClient, echo: Callable[[str], None]) -> None:
+def _print_executors(client: AsfClient, echo: Callable[[str], None]) -> bool:
     echo("executors")
+    usable_count = 0
     for spec in client.config.executors:
         executor = client.executors.get(spec.id)
+        usable = bool(executor and client.router._usable(spec))
+        usable_count += int(usable)
         cooldown = "yes" if _cooldown_active(client, spec.id) else "no"
         extras = []
         if spec.only_skills:
@@ -78,8 +83,10 @@ def _print_executors(client: AsfClient, echo: Callable[[str], None]) -> None:
         suffix = f" {' '.join(extras)}" if extras else ""
         echo(
             f"{spec.id}: kind={spec.kind} tier={int(spec.tier)} "
-            f"available={executor.available() if executor else False} cooldown={cooldown}{suffix}"
+            f"available={executor.available() if executor else False} "
+            f"usable={usable} cooldown={cooldown}{suffix}"
         )
+    return usable_count > 0
 
 
 def _cooldown_active(client: AsfClient, executor_id: str) -> bool:
@@ -88,11 +95,14 @@ def _cooldown_active(client: AsfClient, executor_id: str) -> bool:
 
 
 def _probe_writable(db_path: Path) -> bool:
+    import os
+    import tempfile
+
     try:
         db_path.parent.mkdir(parents=True, exist_ok=True)
-        probe = db_path.with_suffix(".doctor-probe")
-        probe.write_text("", encoding="utf-8")
-        probe.unlink()
+        fd, probe = tempfile.mkstemp(prefix=".onechat-doctor-", dir=db_path.parent)
+        os.close(fd)
+        os.unlink(probe)
         return True
     except OSError:
         return False

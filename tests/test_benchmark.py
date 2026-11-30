@@ -6,8 +6,9 @@ from pathlib import Path
 
 import pytest
 
-from onechat.benchmark import run_benchmark
+from onechat.benchmark import _target_is_proxy_backed, run_benchmark
 from onechat.config import BenchmarkConfig, BenchmarkTarget
+from onechat.contracts import Capability, CostClass, ExecutorSpec, Tier
 from onechat.store import Store
 
 
@@ -265,3 +266,36 @@ def test_benchmark_502_with_numeric_403_in_trace_id_still_retries(store: Store) 
     report = run_benchmark(cfg, store, probe_fn=trace_probe)
     assert len(calls) == 2
     assert report.results[0].status == "healthy"
+
+
+def test_benchmark_rejects_cli_targets_in_client_mode() -> None:
+    cfg = BenchmarkConfig(endpoint="http://127.0.0.1:8789")
+    target = BenchmarkTarget(executor_id="cli-main", model="m")
+    spec = ExecutorSpec(
+        id="cli-main",
+        kind="cli",
+        profile="codex",
+        model="m",
+        tier=Tier.MEDIUM,
+        capabilities=frozenset({Capability.CHAT}),
+        cost=CostClass.FREE,
+        family="openai",
+    )
+    assert _target_is_proxy_backed(target, cfg, {"cli-main": spec}) is not None
+
+
+def test_benchmark_accepts_matching_proxy_target() -> None:
+    cfg = BenchmarkConfig(endpoint="http://127.0.0.1:8789")
+    target = BenchmarkTarget(executor_id="api-main", model="gemini-3")
+    spec = ExecutorSpec(
+        id="api-main",
+        kind="api",
+        model="gemini-3",
+        tier=Tier.MEDIUM,
+        capabilities=frozenset({Capability.CHAT}),
+        cost=CostClass.FREE,
+        family="google",
+        base_url="http://127.0.0.1:8789/v1beta",
+        api_key_env="K",
+    )
+    assert _target_is_proxy_backed(target, cfg, {"api-main": spec}) is None

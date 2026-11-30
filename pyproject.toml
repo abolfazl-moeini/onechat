@@ -4,6 +4,7 @@ version = "0.3.0"
 description = "One chat session surviving AI backend switches (CLI agents + OpenAI-compatible APIs)"
 readme = "README.md"
 license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "Abolfazl Moeini" }]
 requires-python = ">=3.12"
 keywords = ["ai", "cli", "llm", "router", "claude-code", "codex", "gemini", "agents"]
@@ -37,6 +38,7 @@ build-backend = "uv_build"
 
 [tool.uv.build-backend]
 module-name = "onechat"
+source-exclude = ["**/.DS_Store", "**/__pycache__/**", "**/*.pyc"]
 
 [dependency-groups]
 dev = [

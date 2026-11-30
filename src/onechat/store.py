@@ -6,15 +6,39 @@ through append_turn are redacted (never store secret-shaped text).
 
 from __future__ import annotations
 
+import contextlib
+import logging
+import os
 import sqlite3
 import threading
 import time
 from pathlib import Path
 from typing import Any
 
-from .redact import make_redactor, redact
+from .redact import make_redactor
 
-ROUTER_SCHEMA_VERSION = 3
+logger = logging.getLogger("onechat.store")
+
+ROUTER_SCHEMA_VERSION = 4
+
+
+class LeaseLost(Exception):
+    """Raised when a session mutation loses ownership to another worker."""
+
+
+def _secure_sqlite(path: Path | str) -> None:
+    """Best-effort 0700 directory / 0600 SQLite files so conversations stay private."""
+    if str(path) == ":memory:":
+        return
+    base = Path(path).expanduser()
+    with contextlib.suppress(OSError):
+        base.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(base.parent, 0o700)
+    for candidate in (base, Path(f"{base}-wal"), Path(f"{base}-shm")):
+        if candidate.exists():
+            with contextlib.suppress(OSError):
+                os.chmod(candidate, 0o600)
+
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_versions(component TEXT PRIMARY KEY, version INT NOT NULL);
@@ -29,7 +53,7 @@ CREATE TABLE IF NOT EXISTS native_sessions(session_id TEXT, executor_id TEXT, na
 CREATE TABLE IF NOT EXISTS usage(id INTEGER PRIMARY KEY, ts REAL, executor_id TEXT, session_id TEXT,
     run_id TEXT, input_tokens INT, output_tokens INT, cost_usd REAL, stop TEXT);
 CREATE TABLE IF NOT EXISTS cooldowns(executor_id TEXT PRIMARY KEY, until_ts REAL, strikes INT,
-    reason TEXT);
+    reason TEXT, updated_ts REAL);
 CREATE TABLE IF NOT EXISTS executor_overrides(executor_id TEXT PRIMARY KEY, status TEXT NOT NULL,
     enabled_override INT, priority_override INT, latency_s REAL, checked_at REAL NOT NULL,
     detail TEXT);
@@ -41,23 +65,45 @@ CREATE INDEX IF NOT EXISTS idx_usage_run_ts ON usage(run_id, ts);
 class Store:
     """All router persistence. Methods never raise for missing rows; they return None/[]."""
 
-    def __init__(self, path: Path | str, api_key_envs: list[str] | None = None) -> None:
-        self._redact = make_redactor(list(api_key_envs)) if api_key_envs else redact
+    def __init__(
+        self,
+        path: Path | str,
+        api_key_envs: list[str] | None = None,
+        secret_values: list[str] | None = None,
+    ) -> None:
+        self._redact = make_redactor(list(api_key_envs or []), extra_values=secret_values or ())
+        _secure_sqlite(path)
         self._conn = sqlite3.connect(str(path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._lock = threading.Lock()
         with self._lock, self._conn:
             self._conn.execute("PRAGMA busy_timeout=5000")  # BEFORE WAL (T09)
-            self._conn.execute("PRAGMA journal_mode=WAL")
+            mode = self._conn.execute("PRAGMA journal_mode=WAL").fetchone()
+            if mode and str(mode[0]).lower() != "wal":
+                logger.warning("SQLite WAL unavailable; using %s", mode[0])
             self._conn.execute("PRAGMA foreign_keys=ON")
+            self._conn.execute("PRAGMA secure_delete=ON")
             self._conn.executescript(_SCHEMA)
-            self._migrate()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._migrate()
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+        _secure_sqlite(path)
 
     def _migrate(self) -> None:
         """Bump the recorded router schema version forward (T09: v1 -> v2, v3 subagent_role)."""
         cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(turns)").fetchall()}
         if "subagent_role" not in cols:
             self._conn.execute("ALTER TABLE turns ADD COLUMN subagent_role TEXT")
+        ccols = {
+            row["name"] for row in self._conn.execute("PRAGMA table_info(cooldowns)").fetchall()
+        }
+        if "updated_ts" not in ccols:
+            self._conn.execute("ALTER TABLE cooldowns ADD COLUMN updated_ts REAL")
         self._conn.execute(
             "INSERT INTO schema_versions(component, version) VALUES('router', ?) "
             "ON CONFLICT(component) DO UPDATE SET version=excluded.version "
@@ -90,7 +136,7 @@ class Store:
     def create_session(self, sid: str, title: str, workdir: str) -> None:
         self._exec(
             "INSERT INTO sessions(id, title, workdir, created_at) VALUES(?,?,?,?)",
-            (sid, title, workdir, time.time()),
+            (sid, self._redact(title), workdir, time.time()),
         )
 
     def get_session(self, sid: str) -> dict[str, Any] | None:
@@ -139,16 +185,34 @@ class Store:
             )
             return c.rowcount == 1
 
+    def renew_lease(self, sid: str, owner: str, until_ts: float) -> bool:
+        """Renew only an unbroken lease: never re-claim a free/expired/foreign lease."""
+        with self._lock, self._conn:
+            c = self._conn.execute(
+                "UPDATE sessions SET lock_until=? WHERE id=? AND lock_owner=?",
+                (until_ts, sid, owner),
+            )
+            return c.rowcount == 1
+
     def release_lease(self, sid: str, owner: str) -> None:
         """Owner-checked release: another owner's lease is never touched (T09)."""
         sql = "UPDATE sessions SET lock_owner=NULL, lock_until=NULL WHERE id=? AND lock_owner=?"
         self._exec(sql, (sid, owner))
 
-    def set_summary(self, sid: str, summary: str, upto: int) -> None:
-        self._exec(
-            "UPDATE sessions SET summary=?, summary_upto=? WHERE id=?",
-            (self._redact(summary), upto, sid),
-        )
+    def set_summary(self, sid: str, summary: str, upto: int, owner: str | None = None) -> None:
+        clean = self._redact(summary)
+        if owner is None:
+            self._exec(
+                "UPDATE sessions SET summary=?, summary_upto=? WHERE id=?", (clean, upto, sid)
+            )
+            return
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE sessions SET summary=?, summary_upto=? WHERE id=? AND lock_owner=?",
+                (clean, upto, sid, owner),
+            )
+        if cur.rowcount != 1:
+            raise LeaseLost(f"lease lost for session {sid}")
 
     # -- turns ---------------------------------------------------------------
     def append_turn(
@@ -160,12 +224,25 @@ class Store:
         executor_id: str,
         stop: str,
         subagent_role: str | None = None,
+        owner: str | None = None,
     ) -> None:
-        self._exec(
-            "INSERT INTO turns(session_id, idx, role, text, executor_id, stop, created_at, "
-            "subagent_role) VALUES(?,?,?,?,?,?,?,?)",
-            (sid, idx, role, self._redact(text), executor_id, stop, time.time(), subagent_role),
-        )
+        clean = self._redact(text)
+        if owner is None:
+            self._exec(
+                "INSERT INTO turns(session_id, idx, role, text, executor_id, stop, created_at, "
+                "subagent_role) VALUES(?,?,?,?,?,?,?,?)",
+                (sid, idx, role, clean, executor_id, stop, time.time(), subagent_role),
+            )
+            return
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "INSERT INTO turns(session_id, idx, role, text, executor_id, stop, created_at, "
+                "subagent_role) SELECT ?,?,?,?,?,?,?,? "
+                "WHERE EXISTS(SELECT 1 FROM sessions WHERE id=? AND lock_owner=?)",
+                (sid, idx, role, clean, executor_id, stop, time.time(), subagent_role, sid, owner),
+            )
+        if cur.rowcount != 1:
+            raise LeaseLost(f"lease lost for session {sid}")
 
     def turns(self, sid: str, since_idx: int = 0) -> list[dict[str, Any]]:
         return self._query(
@@ -181,13 +258,32 @@ class Store:
         return int(row[0])
 
     # -- native sessions -----------------------------------------------------
-    def set_native(self, sid: str, executor_id: str, native_id: str, last_turn_idx: int) -> None:
-        self._exec(
-            "INSERT INTO native_sessions(session_id, executor_id, native_id, last_turn_idx) "
-            "VALUES(?,?,?,?) ON CONFLICT(session_id, executor_id) "
-            "DO UPDATE SET native_id=excluded.native_id, last_turn_idx=excluded.last_turn_idx",
-            (sid, executor_id, native_id, last_turn_idx),
-        )
+    def set_native(
+        self,
+        sid: str,
+        executor_id: str,
+        native_id: str,
+        last_turn_idx: int,
+        owner: str | None = None,
+    ) -> None:
+        if owner is None:
+            self._exec(
+                "INSERT INTO native_sessions(session_id, executor_id, native_id, last_turn_idx) "
+                "VALUES(?,?,?,?) ON CONFLICT(session_id, executor_id) "
+                "DO UPDATE SET native_id=excluded.native_id, last_turn_idx=excluded.last_turn_idx",
+                (sid, executor_id, native_id, last_turn_idx),
+            )
+            return
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "INSERT INTO native_sessions(session_id, executor_id, native_id, last_turn_idx) "
+                "SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM sessions WHERE id=? AND lock_owner=?) "
+                "ON CONFLICT(session_id, executor_id) "
+                "DO UPDATE SET native_id=excluded.native_id, last_turn_idx=excluded.last_turn_idx",
+                (sid, executor_id, native_id, last_turn_idx, sid, owner),
+            )
+        if cur.rowcount != 1:
+            raise LeaseLost(f"lease lost for session {sid}")
 
     def get_native(self, sid: str, executor_id: str) -> dict[str, Any] | None:
         return self._query_row(
@@ -210,8 +306,73 @@ class Store:
         self._exec(
             "INSERT INTO usage(ts, executor_id, session_id, run_id, input_tokens, "
             "output_tokens, cost_usd, stop) VALUES(?,?,?,?,?,?,?,?)",
-            (ts, executor_id, session_id, run_id, input_tokens, output_tokens, cost_usd, stop),
+            (
+                ts,
+                executor_id,
+                session_id,
+                self._redact(run_id) if run_id else None,
+                input_tokens,
+                output_tokens,
+                cost_usd,
+                stop,
+            ),
         )
+
+    def reserve_usage(
+        self,
+        ts: float,
+        executor_id: str,
+        session_id: str,
+        run_id: str | None,
+        rpm: int | None = None,
+        rpd: int | None = None,
+    ) -> int | None:
+        """Atomically reserve an in-flight request slot; None when a limit is full."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                if rpm is not None:
+                    count = self._conn.execute(
+                        "SELECT COUNT(*) FROM usage WHERE executor_id=? AND ts>=?",
+                        (executor_id, ts - 60),
+                    ).fetchone()[0]
+                    if int(count) >= rpm:
+                        self._conn.rollback()
+                        return None
+                if rpd is not None:
+                    count = self._conn.execute(
+                        "SELECT COUNT(*) FROM usage WHERE executor_id=? AND ts>=?",
+                        (executor_id, ts - 86400),
+                    ).fetchone()[0]
+                    if int(count) >= rpd:
+                        self._conn.rollback()
+                        return None
+                cur = self._conn.execute(
+                    "INSERT INTO usage(ts, executor_id, session_id, run_id, input_tokens, "
+                    "output_tokens, cost_usd, stop) VALUES(?,?,?,?,0,0,0,'reserved')",
+                    (ts, executor_id, session_id, run_id),
+                )
+                self._conn.commit()
+                return int(cur.lastrowid)
+            except Exception:
+                self._conn.rollback()
+                raise
+
+    def finalize_usage(
+        self,
+        usage_id: int,
+        input_tokens: int,
+        output_tokens: int,
+        cost_usd: float | None,
+        stop: str,
+    ) -> None:
+        self._exec(
+            "UPDATE usage SET input_tokens=?, output_tokens=?, cost_usd=?, stop=? WHERE id=?",
+            (input_tokens, output_tokens, cost_usd, stop, usage_id),
+        )
+
+    def release_usage(self, usage_id: int) -> None:
+        self._exec("DELETE FROM usage WHERE id=? AND stop='reserved'", (usage_id,))
 
     def usage_count(self, executor_id: str, since_ts: float) -> int:
         with self._lock:
@@ -243,19 +404,109 @@ class Store:
             ).fetchone()
         return float(row[0]) if row and row[0] is not None else None
 
-    def delete_session(self, sid: str) -> None:
+    def delete_session(self, sid: str, *, force: bool = False, delete_usage: bool = False) -> None:
         with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT lock_owner, lock_until FROM sessions WHERE id=?", (sid,)
+            ).fetchone()
+            if (
+                row is not None
+                and row["lock_owner"]
+                and float(row["lock_until"] or 0) > time.time()
+                and not force
+            ):
+                raise LeaseLost(f"session {sid} has an active lease")
             self._conn.execute("DELETE FROM turns WHERE session_id=?", (sid,))
             self._conn.execute("DELETE FROM native_sessions WHERE session_id=?", (sid,))
+            if delete_usage:
+                self._conn.execute("DELETE FROM usage WHERE session_id=?", (sid,))
             self._conn.execute("DELETE FROM sessions WHERE id=?", (sid,))
 
+    def prune_sessions(self, before_ts: float, *, delete_usage: bool = True) -> int:
+        """Delete idle sessions older than a cutoff; never removes an active lease."""
+        now = time.time()
+        with self._lock, self._conn:
+            rows = self._conn.execute(
+                "SELECT id FROM sessions WHERE created_at < ? "
+                "AND (lock_owner IS NULL OR lock_until IS NULL OR lock_until <= ?)",
+                (before_ts, now),
+            ).fetchall()
+            ids = [str(r["id"]) for r in rows]
+            for sid in ids:
+                self._conn.execute("DELETE FROM turns WHERE session_id=?", (sid,))
+                self._conn.execute("DELETE FROM native_sessions WHERE session_id=?", (sid,))
+                if delete_usage:
+                    self._conn.execute("DELETE FROM usage WHERE session_id=?", (sid,))
+                self._conn.execute("DELETE FROM sessions WHERE id=?", (sid,))
+            return len(ids)
+
+    def prune_usage(self, before_ts: float) -> int:
+        with self._lock, self._conn:
+            cur = self._conn.execute("DELETE FROM usage WHERE ts < ?", (before_ts,))
+            return int(cur.rowcount if cur.rowcount >= 0 else 0)
+
     # -- cooldowns -----------------------------------------------------------
-    def set_cooldown(self, executor_id: str, until_ts: float, strikes: int, reason: str) -> None:
+    def set_cooldown(
+        self,
+        executor_id: str,
+        until_ts: float,
+        strikes: int,
+        reason: str,
+        updated_ts: float | None = None,
+    ) -> None:
         self._exec(
-            "INSERT INTO cooldowns(executor_id, until_ts, strikes, reason) VALUES(?,?,?,?) "
-            "ON CONFLICT(executor_id) DO UPDATE SET "
-            "until_ts=excluded.until_ts, strikes=excluded.strikes, reason=excluded.reason",
-            (executor_id, until_ts, strikes, reason),
+            "INSERT INTO cooldowns(executor_id, until_ts, strikes, reason, updated_ts) "
+            "VALUES(?,?,?,?,?) ON CONFLICT(executor_id) DO UPDATE SET "
+            "until_ts=MAX(cooldowns.until_ts, excluded.until_ts), "
+            "strikes=MAX(cooldowns.strikes, excluded.strikes), "
+            "reason=CASE WHEN excluded.until_ts >= cooldowns.until_ts "
+            "THEN excluded.reason ELSE cooldowns.reason END, "
+            "updated_ts=MAX(COALESCE(cooldowns.updated_ts, 0), excluded.updated_ts)",
+            (executor_id, until_ts, strikes, reason, updated_ts or time.time()),
+        )
+
+    def record_cooldown_failure(
+        self,
+        executor_id: str,
+        now_ts: float,
+        base_delay_s: float,
+        ladder: list[int],
+        reason: str,
+    ) -> float:
+        """Atomically increment strikes and extend (never shorten) a cooldown."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute(
+                    "SELECT until_ts, strikes, reason FROM cooldowns WHERE executor_id=?",
+                    (executor_id,),
+                ).fetchone()
+                strikes = int(row["strikes"] or 0) + 1 if row else 1
+                ladder_delay = ladder[min(strikes - 1, len(ladder) - 1)] if ladder else 0
+                delay = max(base_delay_s, ladder_delay) if base_delay_s > 0 else ladder_delay
+                until_ts = now_ts + max(delay, 0)
+                existing_until = float(row["until_ts"] or 0) if row else 0.0
+                if existing_until > until_ts:
+                    until_ts = existing_until
+                    reason = str(row["reason"] or reason) if row else reason
+                self._conn.execute(
+                    "INSERT INTO cooldowns(executor_id, until_ts, strikes, reason, updated_ts) "
+                    "VALUES(?,?,?,?,?) ON CONFLICT(executor_id) DO UPDATE SET "
+                    "until_ts=excluded.until_ts, strikes=excluded.strikes, "
+                    "reason=excluded.reason, updated_ts=excluded.updated_ts",
+                    (executor_id, until_ts, strikes, reason, now_ts),
+                )
+                self._conn.commit()
+                return until_ts
+            except Exception:
+                self._conn.rollback()
+                raise
+
+    def clear_cooldown_if_not_newer(self, executor_id: str, started_ts: float) -> None:
+        """Clear only when the cooldown predates this successful physical attempt."""
+        self._exec(
+            "DELETE FROM cooldowns WHERE executor_id=? AND (updated_ts IS NULL OR updated_ts <= ?)",
+            (executor_id, started_ts),
         )
 
     def get_cooldown(self, executor_id: str) -> dict[str, Any] | None:
@@ -315,6 +566,29 @@ class Store:
 
     def get_executor_overrides(self) -> dict[str, dict[str, Any]]:
         return {str(r["executor_id"]): r for r in self._query("SELECT * FROM executor_overrides")}
+
+    def replace_executor_overrides(
+        self, records: list[dict[str, Any]], target_ids: list[str] | None = None
+    ) -> None:
+        """Persist one complete benchmark generation atomically."""
+        now = time.time()
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM executor_overrides")
+            for rec in records:
+                detail = self._redact(str(rec.get("detail") or "")) or None
+                self._conn.execute(
+                    "INSERT INTO executor_overrides(executor_id, status, enabled_override, "
+                    "priority_override, latency_s, checked_at, detail) VALUES(?,?,?,?,?,?,?)",
+                    (
+                        rec["executor_id"],
+                        rec["status"],
+                        rec.get("enabled_override"),
+                        rec.get("priority_override"),
+                        rec.get("latency_s"),
+                        now,
+                        detail,
+                    ),
+                )
 
     def clear_executor_override(self, executor_id: str) -> None:
         self._exec("DELETE FROM executor_overrides WHERE executor_id=?", (executor_id,))

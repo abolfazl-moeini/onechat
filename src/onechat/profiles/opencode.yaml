@@ -2,9 +2,10 @@
 # --session/--continue/--model verified-local from help. Free models: openrouter/<id>:free.
 name: opencode
 binary: opencode
-new:    ["run", "{prompt}", "--format", "json", "-m", "{model}", "{auto}"]
-resume: ["run", "{prompt}", "--session", "{session_id}", "--format", "json", "-m", "{model}", "{auto}"]
-auto:   ["--auto"]
+new:    ["run", "--format", "json", "-m", "{model}", "{auto}", "{prompt}"]
+resume: ["run", "--session", "{session_id}", "--format", "json", "-m", "{model}", "{auto}", "{prompt}"]
+auto:   []
+unsafe_auto: ["--auto"]
 prompt_via: argv
 parser: opencode_json
 quota_patterns: ["http 429", "rate limit", "quota", "insufficient credit", "limit reach", "limit reached"]

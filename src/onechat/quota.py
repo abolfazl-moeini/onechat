@@ -29,6 +29,7 @@ _RELATIVE_RE = re.compile(
 )
 _UNIT_SECONDS = {"h": 3600.0, "ms": 0.001, "m": 60.0, "s": 1.0}
 _KEYWORDS = ("try again", "retry", "resets", "usage limit", "rate limit", "quota", "wait")
+MAX_RETRY_AFTER_S = 30 * 86400
 
 
 def parse_retry_after(text: str, now: datetime) -> int | None:
@@ -42,7 +43,7 @@ def parse_retry_after(text: str, now: datetime) -> int | None:
     if absolute:
         reset = _parse_iso(absolute.group(1))
         if reset is not None:
-            return max(int((reset - now).total_seconds()), 0)
+            return min(max(int((reset - now).total_seconds()), 0), MAX_RETRY_AFTER_S)
     return _relative_from_phrase(text)
 
 
@@ -63,7 +64,7 @@ def _relative_from_phrase(text: str) -> int | None:
     total = 0.0
     for number, unit in re.findall(r"(\d+(?:\.\d+)?)\s*(h|ms|m|s)\b", phrase.group(1), re.I):
         total += float(number) * _UNIT_SECONDS[unit.lower()]
-    return math.ceil(total) if total > 0 else None
+    return min(math.ceil(total), MAX_RETRY_AFTER_S) if total > 0 else None
 
 
 def _utc_now_ts() -> float:
@@ -136,6 +137,21 @@ class QuotaBook:
                 blockers.append(release_ts + window_s)
         return max(blockers) if blockers else None
 
+    def reserve(self, spec: ExecutorSpec, session_id: str, run_id: str | None) -> int | None:
+        """Atomically reserve an rpm/rpd slot before dispatch."""
+        return self._store.reserve_usage(
+            self._clock(),
+            spec.id,
+            session_id,
+            run_id,
+            rpm=spec.limits.rpm,
+            rpd=spec.limits.rpd,
+        )
+
+    def release(self, usage_id: int | None) -> None:
+        if usage_id is not None:
+            self._store.release_usage(usage_id)
+
     def record(
         self,
         spec: ExecutorSpec,
@@ -145,21 +161,35 @@ class QuotaBook:
         sole_usable: bool = False,
         all_specs: list[ExecutorSpec] | None = None,
         profiles: dict[str, CliProfile] | None = None,
+        usage_id: int | None = None,
+        started_at: float | None = None,
     ) -> None:
         now = self._clock()
-        self._store.record_usage(
-            ts=now,
-            executor_id=spec.id,
-            session_id=session_id,
-            run_id=run_id,
-            input_tokens=result.usage.input_tokens,
-            output_tokens=result.usage.output_tokens,
-            cost_usd=result.usage.cost_usd,
-            stop=result.stop.value,
-        )
+        if usage_id is not None:
+            self._store.finalize_usage(
+                usage_id,
+                result.usage.input_tokens,
+                result.usage.output_tokens,
+                result.usage.cost_usd,
+                result.stop.value,
+            )
+        else:
+            self._store.record_usage(
+                ts=now,
+                executor_id=spec.id,
+                session_id=session_id,
+                run_id=run_id,
+                input_tokens=result.usage.input_tokens,
+                output_tokens=result.usage.output_tokens,
+                cost_usd=result.usage.cost_usd,
+                stop=result.stop.value,
+            )
         if result.stop == Stop.DONE:
-            self._store.clear_cooldown(spec.id)
-            self._clear_sibling_cooldown(spec, all_specs, profiles)
+            if started_at is None:
+                self._store.clear_cooldown(spec.id)
+            else:
+                self._store.clear_cooldown_if_not_newer(spec.id, started_at)
+            self._clear_sibling_cooldown(spec, all_specs, profiles, started_at)
             return
         if result.stop == Stop.AUTH:
             until_ts = now + self._policy.auth_cooldown_s
@@ -174,6 +204,7 @@ class QuotaBook:
         spec: ExecutorSpec,
         all_specs: list[ExecutorSpec] | None,
         profiles: dict[str, CliProfile] | None,
+        started_at: float | None = None,
     ) -> None:
         if not self._policy.share_profile_cooldown or not all_specs or not spec.profile:
             return
@@ -182,7 +213,10 @@ class QuotaBook:
             return
         for s in all_specs:
             if s.id != spec.id and s.profile == spec.profile and s.env == spec.env:
-                self._store.clear_cooldown(s.id)
+                if started_at is None:
+                    self._store.clear_cooldown(s.id)
+                else:
+                    self._store.clear_cooldown_if_not_newer(s.id, started_at)
 
     def _is_structural_error(
         self,
@@ -208,24 +242,6 @@ class QuotaBook:
         )
         return any(m in err for m in markers)
 
-    def _failure_delay(
-        self, spec: ExecutorSpec, result: TurnResult, strikes: int, is_structural: bool
-    ) -> int | None:
-        if result.stop == Stop.ERROR:
-            if is_structural:
-                base = self._policy.error_cooldown_s
-            elif self._policy.error_cooldown_s > 0:
-                return 60
-            else:
-                return None
-        elif result.stop == Stop.TIMEOUT:
-            base = self._policy.timeout_cooldown_s
-        else:
-            base = self._policy.quota_cooldown_s
-        ladder = self._policy.backoff_strikes
-        ladder_delay = ladder[min(strikes - 1, len(ladder) - 1)] if ladder else base
-        return max(base, ladder_delay) if base > 0 else ladder_delay
-
     def _propagate_sibling_cooldown(
         self,
         spec: ExecutorSpec,
@@ -246,7 +262,14 @@ class QuotaBook:
         ]
         if not siblings:
             return
-        usable_now = [s for s in all_specs if s.enabled and self.available(s)]
+        usable_now = [
+            s
+            for s in all_specs
+            if s.enabled
+            and self.available(s)
+            and bool(s.capabilities & spec.capabilities)
+            and s.tier >= spec.tier
+        ]
         if len(usable_now) <= len(siblings) + 1 and all(
             s.id == spec.id or s in siblings for s in usable_now
         ):
@@ -265,10 +288,14 @@ class QuotaBook:
     ) -> None:
         existing = self._store.get_cooldown(spec.id) or {}
         if result.stop == Stop.QUOTA and result.retry_after_s is not None:
-            delay_s = max(1, result.retry_after_s)
-            self._store.set_cooldown(
-                spec.id, now + delay_s, existing.get("strikes", 0) + 1, "quota"
+            until_ts = self._store.record_cooldown_failure(
+                spec.id,
+                now,
+                max(0, result.retry_after_s),
+                [],
+                "quota",
             )
+            self._propagate_sibling_cooldown(spec, until_ts, "quota", all_specs, profiles)
             return
         is_structural = self._is_structural_error(spec, result, profiles)
         if sole_usable and not is_structural:
@@ -277,11 +304,20 @@ class QuotaBook:
         needs_gate = self._policy.min_requests > 1 and not is_structural
         if needs_gate and not demonstrated and not self._statistically_failing(spec.id):
             return
-        strikes = existing.get("strikes", 0) + 1
-        delay = self._failure_delay(spec, result, strikes, is_structural)
-        if delay is None or delay <= 0:
+        if result.stop == Stop.ERROR:
+            if not is_structural:
+                return
+            base_delay = self._policy.error_cooldown_s
+            reason = "error"
+        elif result.stop == Stop.TIMEOUT:
+            base_delay = self._policy.timeout_cooldown_s
+            reason = "timeout"
+        else:
+            base_delay = self._policy.quota_cooldown_s
+            reason = "quota"
+        if base_delay <= 0 and not self._policy.backoff_strikes:
             return
-        reason = "error" if result.stop == Stop.ERROR else result.stop.value
-        until_ts = now + delay
-        self._store.set_cooldown(spec.id, until_ts, strikes, reason)
+        until_ts = self._store.record_cooldown_failure(
+            spec.id, now, base_delay, list(self._policy.backoff_strikes), reason
+        )
         self._propagate_sibling_cooldown(spec, until_ts, reason, all_specs, profiles)

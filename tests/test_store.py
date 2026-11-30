@@ -156,7 +156,7 @@ def test_usage_indexes_created_and_schema_version_2(tmp_path) -> None:
         version = s2.conn.execute(
             "SELECT version FROM schema_versions WHERE component='router'"
         ).fetchone()[0]
-        assert version == 3
+        assert version == 4
         indexes = {
             r["name"] for r in s2.conn.execute("SELECT name FROM sqlite_master WHERE type='index'")
         }
@@ -305,9 +305,29 @@ def test_executor_override_redacts_detail(tmp_path: Path, monkeypatch) -> None:
         s.close()
 
 
-def test_schema_version_is_3(store) -> None:
+def test_schema_version_is_4(store) -> None:
     from onechat.store import ROUTER_SCHEMA_VERSION
 
-    assert ROUTER_SCHEMA_VERSION == 3
+    assert ROUTER_SCHEMA_VERSION == 4
     rows = store._query("SELECT version FROM schema_versions WHERE component='router'")
-    assert rows[0]["version"] == 3
+    assert rows[0]["version"] == 4
+
+
+def test_set_cooldown_never_shortens_an_existing_longer_cooldown(store) -> None:
+    store.set_cooldown("e1", until_ts=2000.0, strikes=1, reason="quota")
+    store.set_cooldown("e1", until_ts=1000.0, strikes=2, reason="timeout")
+    cd = store.get_cooldown("e1")
+    assert cd["until_ts"] == 2000.0
+    assert cd["strikes"] == 2
+    assert cd["reason"] == "quota"
+
+
+def test_prune_sessions_removes_only_old_idle_rows(store) -> None:
+    store.create_session("old", "old", "/tmp")
+    store.create_session("new", "new", "/tmp")
+    store.append_turn("old", 0, "user", "old text", "", "done")
+    store.conn.execute("UPDATE sessions SET created_at=0 WHERE id='old'")
+    store.conn.commit()
+    assert store.prune_sessions(1000.0) == 1
+    assert store.get_session("old") is None
+    assert store.get_session("new") is not None

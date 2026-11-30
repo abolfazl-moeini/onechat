@@ -290,14 +290,6 @@ def test_cli_fixture_classification_per_profile() -> None:
         assert result.duration_s >= 0
 
 
-@pytest.mark.parametrize("case", ["new_turn", "resume_turn", "edit_turn", "bad_model"])
-def test_fixture_absent_is_naturally_skipped(case: str) -> None:
-    from router_fakes import FIXTURE_ROOT
-
-    if not (FIXTURE_ROOT / "codex" / f"{case}.jsonl").exists():
-        pytest.skip(f"fixture {case} absent (live capture deferred)")
-
-
 def test_process_runner_inactivity_timeout_kills_silent_child(tmp_path: Path) -> None:
     """AsyncProcessRunner aborts a subprocess that emits 0 bytes within inactivity_timeout_s."""
     import asyncio

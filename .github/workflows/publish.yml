@@ -5,25 +5,93 @@ on:
     types: [published]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
+  build:
+    name: Verify and build release artifacts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Install locked dependencies
+        run: uv sync --locked
+      - name: Lint check (ruff)
+        run: uv run ruff check .
+      - name: Format check (ruff)
+        run: uv run ruff format --check .
+      - name: Run unit tests
+        run: uv run pytest -q
+      - name: Verify release tag matches package version
+        if: github.event_name == 'release'
+        run: |
+          uv run python - <<'PY'
+          import os
+          import tomllib
+
+          version = tomllib.load(open("pyproject.toml", "rb"))["project"]["version"]
+          tag = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+          if tag != version:
+              raise SystemExit(f"tag {tag!r} != package version {version!r}")
+          PY
+      - name: Build wheel and sdist
+        run: uv build --out-dir dist
+      - name: Inspect artifacts (license, version, no Finder metadata)
+        run: |
+          uv run python - <<'PY'
+          import pathlib
+          import tarfile
+          import tomllib
+          import zipfile
+
+          version = tomllib.load(open("pyproject.toml", "rb"))["project"]["version"]
+          dist = pathlib.Path("dist")
+          wheels = list(dist.glob("*.whl"))
+          sdists = list(dist.glob("*.tar.gz"))
+          assert len(wheels) == 1 and len(sdists) == 1, "expected one wheel and one sdist"
+          assert version in wheels[0].name and version in sdists[0].name
+          with zipfile.ZipFile(wheels[0]) as z:
+              names = z.namelist()
+              assert any(n.endswith("LICENSE") for n in names), "wheel missing LICENSE"
+              assert not any(".DS_Store" in n for n in names), "wheel contains .DS_Store"
+          with tarfile.open(sdists[0]) as t:
+              names = t.getnames()
+              assert any(n.endswith("LICENSE") for n in names), "sdist missing LICENSE"
+              assert not any(".DS_Store" in n for n in names), "sdist contains .DS_Store"
+          PY
+      - name: Clean-install smoke test
+        run: |
+          python -m venv /tmp/onechat-smoke
+          /tmp/onechat-smoke/bin/pip install --quiet dist/*.whl
+          /tmp/onechat-smoke/bin/onechat --help >/dev/null
+      - name: Upload validated artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dist
+          path: dist/
+
   pypi-publish:
-    name: Build and publish to PyPI
+    name: Publish to PyPI
+    needs: build
     runs-on: ubuntu-latest
     environment:
       name: pypi
       url: https://pypi.org/p/onechat-cli
     permissions:
       id-token: write
-
     steps:
-      - uses: actions/checkout@v4
-      - name: Install uv
-        uses: astral-sh/setup-uv@v3
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - name: Download validated artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          python-version: "3.12"
-      - name: Build wheel and sdist
-        run: uv build
+          name: dist
+          path: dist/
       - name: Publish to PyPI (Trusted Publishing)
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+        with:
+          packages-dir: dist/

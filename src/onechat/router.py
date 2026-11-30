@@ -39,7 +39,7 @@ from .router_helpers import (
 )
 from .scoring import skill_allowed
 from .selector import Need, clamp_tier, coerce_tier, resolve_tier
-from .store import Store
+from .store import LeaseLost, Store
 
 LEASE_TTL_S = 300.0
 
@@ -61,7 +61,10 @@ class Router:
         self.config, self.store, self.executors = config, store, executors
         self.quota, self._git, self.max_attempts = quota, git, max_attempts
         self._clock, self.lease_renew_s = clock, lease_renew_s
+        if not 0 < lease_renew_s < LEASE_TTL_S:
+            raise ValueError("lease_renew_s must be > 0 and < LEASE_TTL_S")
         self._session_locks: dict[str, asyncio.Lock] = {}
+        self._session_waiters: dict[str, int] = {}
 
     async def turn(
         self,
@@ -72,14 +75,22 @@ class Router:
         run_id: str | None = None,
     ) -> Reply:
         lock = self._session_locks.setdefault(session_id, asyncio.Lock())
+        self._session_waiters[session_id] = self._session_waiters.get(session_id, 0) + 1
         try:
             async with lock:
                 if self.store.get_session(session_id) is None:
                     raise ValueError(f"unknown session {session_id!r}")
                 return await self._turn_locked(session_id, prompt, need, on_event, run_id)
+        except LeaseLost as exc:
+            raise SessionBusy(str(exc)) from exc
         finally:
-            if not lock.locked() and self._session_locks.get(session_id) is lock:
-                self._session_locks.pop(session_id, None)
+            remaining = self._session_waiters.get(session_id, 1) - 1
+            if remaining <= 0:
+                self._session_waiters.pop(session_id, None)
+                if not lock.locked() and self._session_locks.get(session_id) is lock:
+                    self._session_locks.pop(session_id, None)
+            else:
+                self._session_waiters[session_id] = remaining
 
     async def _turn_locked(
         self, session_id: str, prompt: str, need: Need, on_event: OnEvent | None, run_id: str | None
@@ -87,9 +98,10 @@ class Router:
         session = self.store.get_session(session_id) or {}
         owner = f"{os.getpid()}:{uuid.uuid4().hex[:8]}"
         self._acquire_lease(session_id, session, owner)
-        renewal = asyncio.create_task(self._renew_lease(session_id, owner))
+        lost = asyncio.Event()
+        renewal = asyncio.create_task(self._renew_lease(session_id, owner, lost))
         try:
-            return await self._turn_leased(session_id, prompt, need, on_event, run_id)
+            return await self._turn_leased(session_id, prompt, need, on_event, run_id, owner, lost)
         finally:
             renewal.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -103,14 +115,17 @@ class Router:
         if not self.store.acquire_lease(session_id, owner, now + LEASE_TTL_S, now):
             raise SessionBusy(f"session {session_id} busy")
 
-    async def _renew_lease(self, session_id: str, owner: str) -> None:
+    async def _renew_lease(self, session_id: str, owner: str, lost: asyncio.Event) -> None:
         """Keep the cross-process lease alive while a long turn runs (T12a: CAS + safe)."""
         while True:
             await asyncio.sleep(self.lease_renew_s)
-            with contextlib.suppress(Exception):
-                self.store.acquire_lease(
-                    session_id, owner, self._clock() + LEASE_TTL_S, self._clock()
-                )
+            try:
+                still_owned = self.store.renew_lease(session_id, owner, self._clock() + LEASE_TTL_S)
+            except Exception:
+                still_owned = False
+            if not still_owned:
+                lost.set()
+                return
 
     def _prepare_cands(
         self, session_id: str, prompt: str, need: Need, tier: Tier
@@ -129,6 +144,7 @@ class Router:
             ttl,
             self._usable,
         )
+        roles = self._eligible_roles(roles, need, tier, specs)
         sess = self.store.get_session(session_id) or {}
         wd = Path(str(sess["workdir"])) if sess.get("workdir") else None
         cands, eligible, _, eff_need = select_candidates(
@@ -136,17 +152,46 @@ class Router:
         )
         return cands, eligible, specs, eff_need
 
+    def _eligible_roles(
+        self, roles: dict[str, str], need: Need, tier: Tier, specs: list[Any]
+    ) -> dict[str, str]:
+        """Drop role targets that the effective need cannot actually use."""
+        by_id = {s.id: s for s in specs}
+        out = dict(roles)
+        for role, target in roles.items():
+            spec = by_id.get(target)
+            if spec is None:
+                continue
+            if (
+                not spec.enabled
+                or need.capability not in spec.capabilities
+                or (need.avoid_family is not None and spec.family == need.avoid_family)
+                or (tier is not None and need.executor_id is None and spec.tier < tier)
+                or (spec.cost == CostClass.PAID and not self.config.tier_policy.allow_paid)
+            ):
+                out.pop(role, None)
+        return out
+
     async def _turn_leased(
-        self, session_id: str, prompt: str, need: Need, on_event: OnEvent | None, run_id: str | None
+        self,
+        session_id: str,
+        prompt: str,
+        need: Need,
+        on_event: OnEvent | None,
+        run_id: str | None,
+        owner: str,
+        lost: asyncio.Event,
     ) -> Reply:
         tier = self._resolve_tier(need, prompt)
         cands, eligible, specs, eff_need = self._prepare_cands(session_id, prompt, need, tier)
         if not cands:
             raise NoExecutorAvailable(retry_at=self.quota.earliest_available(eligible))
-        assistant_idx = self._append_user(session_id, prompt)
+        assistant_idx = self._append_user(session_id, prompt, owner)
         failed: list[str] = []
         attempts = cands[: self.max_attempts]
         for idx, spec in enumerate(attempts, 1):
+            if lost.is_set():
+                raise SessionBusy(f"session {session_id} lease lost")
             if not self.quota.available(spec):
                 continue
             self._emit(
@@ -156,9 +201,17 @@ class Router:
                     text=f"attempt {idx}/{len(attempts)}: {spec.id} ({spec.model})",
                 ),
             )
-            result, resumed = await self._attempt(
-                session_id, spec, eff_need, prompt, failed, on_event
-            )
+            reservation = self.quota.reserve(spec, session_id, run_id)
+            if reservation is None:
+                continue
+            started_at = self._clock()
+            try:
+                result, resumed = await self._attempt(
+                    session_id, spec, eff_need, prompt, failed, on_event, owner, run_id
+                )
+            except BaseException:
+                self.quota.release(reservation)
+                raise
 
             sole = self._sole_usable(spec, eff_need, tier, specs=specs)
             self.quota.record(
@@ -169,10 +222,23 @@ class Router:
                 sole_usable=sole,
                 all_specs=specs,
                 profiles=self.config.profiles,
+                usage_id=reservation,
+                started_at=started_at,
             )
+            if lost.is_set():
+                raise SessionBusy(f"session {session_id} lease lost")
             if result.stop == Stop.DONE:
                 return await self._finish(
-                    session_id, spec, result, failed, assistant_idx, resumed, on_event, eff_need
+                    session_id,
+                    spec,
+                    result,
+                    failed,
+                    assistant_idx,
+                    resumed,
+                    on_event,
+                    eff_need,
+                    owner,
+                    run_id,
                 )
             failed.append(spec.id)
             self._emit(on_event, Event(kind="status", text=f"{spec.id}: {result.stop} → next"))
@@ -185,13 +251,15 @@ class Router:
             return clamp_tier(exp, prompt, policy)
         return resolve_tier(need, prompt, policy)
 
-    def _append_user(self, session_id: str, prompt: str) -> int:
+    def _append_user(self, session_id: str, prompt: str, owner: str) -> int:
         """Store the user turn once (T12a): a retry of the SAME prompt reuses the row."""
         turns = self.store.turns(session_id)
         if turns and turns[-1]["role"] == "user" and turns[-1]["text"] == prompt:
             return int(turns[-1]["idx"]) + 1
         idx = self.store.next_turn_idx(session_id)
-        self.store.append_turn(session_id, idx, "user", prompt, executor_id="", stop="done")
+        self.store.append_turn(
+            session_id, idx, "user", prompt, executor_id="", stop="done", owner=owner
+        )
         return idx + 1
 
     async def _attempt(
@@ -202,12 +270,22 @@ class Router:
         prompt: str,
         failed: list[str],
         on_event: OnEvent | None,
+        owner: str,
+        run_id: str | None,
     ) -> tuple[TurnResult, bool]:
         executor = self.executors[spec.id]
         req = await self._build_request(session_id, spec, need, prompt, failed)
         result = await executor.run(req, on_event)
         if result.stop == Stop.ERROR and req.native_session_id and stale_session(result.error):
-            self.store.set_native(session_id, spec.id, "", -1)  # invalidate (T12a)
+            self.quota.record(
+                spec,
+                result,
+                session_id,
+                run_id,
+                all_specs=[e.spec for e in self.executors.values()],
+                profiles=self.config.profiles,
+            )
+            self.store.set_native(session_id, spec.id, "", -1, owner=owner)  # invalidate (T12a)
             fresh = await self._build_request(session_id, spec, need, prompt, failed)
             return await executor.run(fresh, on_event), False
         return result, bool(req.native_session_id)
@@ -268,6 +346,8 @@ class Router:
         resumed: bool,
         on_event: OnEvent | None,
         need: Need | None = None,
+        owner: str | None = None,
+        run_id: str | None = None,
     ) -> Reply:
         self.store.append_turn(
             session_id,
@@ -277,13 +357,17 @@ class Router:
             executor_id=spec.id,
             stop=result.stop.value,
             subagent_role=need.role if need else None,
+            owner=owner,
         )
-        warnings = advance_native(self.store, session_id, spec, result, assistant_idx, resumed)
+        warnings = advance_native(
+            self.store, session_id, spec, result, assistant_idx, resumed, owner=owner
+        )
         for warn in warnings:
             self._emit(on_event, Event(kind="status", text=warn))
         session = self.store.get_session(session_id) or {}
         turns = self.store.turns(session_id, since_idx=0)  # full history (T12a off-by-one)
-        await self._safe_compact(session, turns)
+        with contextlib.suppress(asyncio.CancelledError):
+            await self._safe_compact(session, turns, owner, run_id)
         self._emit(on_event, Event(kind="status", text=f"{spec.id}: done"))
         native_row = self.store.get_native(session_id, spec.id)
         native_sid = result.native_session_id
@@ -306,14 +390,22 @@ class Router:
             continuity_mode=continuity_mode,
         )
 
-    async def _safe_compact(self, session: dict[str, Any], turns: list[dict[str, Any]]) -> None:
+    async def _safe_compact(
+        self,
+        session: dict[str, Any],
+        turns: list[dict[str, Any]],
+        owner: str | None = None,
+        run_id: str | None = None,
+    ) -> None:
         """Compaction is best-effort: a summarizer failure keeps the reply intact (T12a)."""
         with contextlib.suppress(Exception):
             wd = Path(str(session.get("workdir", ".")))
-            summarizer = make_summarizer(self.config, self.executors, self.quota, self._usable, wd)
+            summarizer = make_summarizer(
+                self.config, self.executors, self.quota, self._usable, wd, run_id
+            )
             compacted = await maybe_compact(session, turns, self.config.handoff, summarizer)
             if compacted is not None:
-                self.store.set_summary(str(session["id"]), *compacted)
+                self.store.set_summary(str(session["id"]), *compacted, owner=owner)
 
     def _emit(self, on_event: OnEvent | None, event: Event) -> None:
         with contextlib.suppress(Exception):

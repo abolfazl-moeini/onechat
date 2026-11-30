@@ -4,7 +4,8 @@ name: gemini
 binary: gemini
 new:    ["-p", "{prompt}", "-o", "stream-json", "-m", "{model}", "{auto}"]
 resume: ["-p", "{prompt}", "--resume", "{session_id}", "-o", "stream-json", "-m", "{model}", "{auto}"]
-auto:   ["--approval-mode", "yolo"]
+auto:   []
+unsafe_auto: ["--approval-mode", "yolo"]
 prompt_via: argv
 parser: gemini_stream_json
 quota_patterns: ["quota", "http 429", "rate limit", "RESOURCE_EXHAUSTED"]

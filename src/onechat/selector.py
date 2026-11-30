@@ -20,10 +20,11 @@ def is_high_effort_benchmark(prompt: str) -> bool:
 
 
 def clamp_tier(tier: Tier, prompt: str, policy: TierPolicy) -> Tier:
-    """Enforce TierPolicy min_tier and max_tier bounds, with benchmark HIGH exception."""
+    """Enforce TierPolicy bounds; benchmark tokens act as a HIGH lower bound, not a reset."""
+    bounded = Tier(max(policy.min_tier, min(tier, policy.max_tier)))
     if is_high_effort_benchmark(prompt):
-        return Tier.HIGH
-    return Tier(max(policy.min_tier, min(tier, policy.max_tier)))
+        return Tier(max(bounded, int(Tier.HIGH)))
+    return bounded
 
 
 class Need(BaseModel):
@@ -43,11 +44,13 @@ class Need(BaseModel):
     @field_validator("skills", mode="before")
     @classmethod
     def _coerce_skills(cls, v: object) -> tuple[str, ...]:
-        if isinstance(v, (list, tuple, set)):
+        if isinstance(v, (list, tuple, set, frozenset)):
             return tuple(str(x).strip().lower() for x in v if str(x).strip())
         if isinstance(v, str):
             return tuple(str(x).strip().lower() for x in v.split(",") if str(x).strip())
-        return ()
+        if v is None:
+            raise ValueError("skills must not be null")
+        raise ValueError("skills must be a list or comma-separated string")
 
 
 __all__ = [
@@ -60,6 +63,17 @@ __all__ = [
 ]
 
 
+def _keyword_hit(prompt_lower: str, keywords: list[str]) -> bool:
+    """Match configured keywords as whole words/phrases, case-insensitively."""
+    for keyword in keywords:
+        token = keyword.strip().lower()
+        if not token:
+            continue
+        if re.search(rf"(?<![a-z0-9_]){re.escape(token)}(?![a-z0-9_])", prompt_lower):
+            return True
+    return False
+
+
 def resolve_tier(need: Need, prompt: str, policy: TierPolicy) -> Tier:
     """Auto tier: task_kind map -> keywords -> short prompt -> chat_default; escalate, cap MAX."""
     tier: Tier
@@ -70,9 +84,9 @@ def resolve_tier(need: Need, prompt: str, policy: TierPolicy) -> Tier:
         tier = Tier.LOW
     else:
         tier = policy.chat_default
-    if any(k.lower() in lowered for k in policy.high_keywords):
+    if _keyword_hit(lowered, policy.high_keywords):
         tier = Tier(max(tier, int(Tier.HIGH)))
-    if any(k.lower() in lowered for k in policy.max_keywords):
+    if _keyword_hit(lowered, policy.max_keywords):
         tier = Tier.MAX
     if need.failures and policy.escalate_every > 0:
         tier = Tier(min(tier + need.failures // policy.escalate_every, int(Tier.MAX)))
@@ -136,7 +150,7 @@ def _sort_candidates(
 ) -> list[ExecutorSpec]:
     if not skill_cfg or not skill_cfg.enabled or not need.skills:
         by_role = _filter_role(_sort_rest(cands, tier, policy), need, roles)
-        return _filter_model(by_role, need.model)
+        return _filter_model(by_role, need.model, strict=not need.allow_fallback)
 
     if not need.allow_fallback and need.role and roles and need.role in roles:
         cands = _filter_role(cands, need, roles)
@@ -259,12 +273,9 @@ def _filtered(
         and s.id not in need.exclude
         and (s.cost != CostClass.PAID or policy.allow_paid)
         and s.tier >= tier
+        and (need.avoid_family is None or s.family != need.avoid_family)
         and skill_allowed(s, need.skills, aliases)
     ]
-    if need.avoid_family is not None:
-        avoided = [s for s in base if s.family != need.avoid_family]
-        if avoided:
-            return avoided
     return base
 
 

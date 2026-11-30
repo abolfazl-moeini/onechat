@@ -80,7 +80,12 @@ class Session:
         """Pin executor/tier (T12b: _UNSET fields keep their current pinned value)."""
         row = self._client.store.get_session(self.id) or {}
         executor_id = row.get("pinned_executor") if executor is _UNSET else executor
-        tier_value = row.get("tier") if tier is _UNSET else (int(tier) if tier else None)
+        if tier is _UNSET:
+            tier_value = row.get("tier")
+        else:
+            from .selector import coerce_tier
+
+            tier_value = int(coerce_tier(tier)) if tier else None
         self._client.store.pin(self.id, executor_id=executor_id, tier=tier_value)
 
     def history(self) -> list[dict[str, Any]]:
@@ -98,6 +103,9 @@ class OneChatClient:
             api_key_envs=sorted(
                 {spec.api_key_env for spec in self.config.executors if spec.api_key_env}
             ),
+            secret_values=[
+                value for spec in self.config.executors for value in spec.env.values() if value
+            ],
         )
         target_ids = (
             {t.executor_id for t in getattr(self.config.benchmark, "targets", [])}
@@ -132,8 +140,15 @@ class OneChatClient:
             if latest and latest.get("id"):
                 sid = str(latest["id"])
         sid = sid or f"s-{time.time_ns():x}-{secrets.token_hex(4)}"
-        if self.store.get_session(sid) is None:
+        existing = self.store.get_session(sid)
+        if existing is None:
             self.store.create_session(sid, title=title or sid, workdir=resolved_wd)
+        else:
+            stored = existing.get("workdir")
+            if stored and Path(str(stored)).expanduser().resolve() != Path(resolved_wd):
+                raise ValueError(
+                    f"session {sid!r} is bound to workdir {stored!r}, not {resolved_wd!r}"
+                )
         return Session(self, sid)
 
     async def ask_once(self, prompt: str, **need: Any) -> Reply:
@@ -146,19 +161,25 @@ class OneChatClient:
             self._drop_session(sid)  # ephemeral: no rows kept (T12b)
 
     def _drop_session(self, sid: str) -> None:
-        """Ephemeral-session teardown: turns first (FK), then native rows, then the row."""
-        self.store.delete_session(sid)
+        """Ephemeral-session teardown: turns/usage first (FK), then native rows, then the row."""
+        self.store.delete_session(sid, delete_usage=True)
 
     def close(self) -> None:
         """Release the store (T12b). Any later store use fails closed."""
         self.store.close()
 
     async def aclose(self) -> None:
+        errors: list[Exception] = []
         for executor in self.executors.values():
             aclose = getattr(executor, "aclose", None)
             if callable(aclose):
-                await aclose()
+                try:
+                    await aclose()
+                except Exception as exc:  # noqa: BLE001 - close every resource, then report
+                    errors.append(exc)
         self.close()
+        if errors:
+            raise errors[0]
 
     @classmethod
     def _for_tests(

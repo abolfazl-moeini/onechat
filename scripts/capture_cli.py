@@ -21,9 +21,12 @@ import sys
 import time
 from pathlib import Path
 
+from onechat.redact import make_redactor, redact
+
 SECRET_RE = re.compile(r"(sk|gsk|AIza|ghp|xox)[A-Za-z0-9_\-]{10,}")
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
 STDERR_TAIL_LINES = 40
+SAFE_COMPONENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 PLAN_FILES_ADDENDUM = (
     "tests/test_capture_cli.py: Plan 01 Step 3 requires a smoke test for this script "
@@ -31,26 +34,27 @@ PLAN_FILES_ADDENDUM = (
 )
 
 
-def sanitize(text: str, home: str) -> str:
+def sanitize(text: str, home: str, redactor=redact) -> str:
     """Replace secrets, home paths and emails. Applied to everything we persist."""
+    text = redactor(text)
     text = text.replace(home, "$HOME")
     text = SECRET_RE.sub("[REDACTED]", text)
     text = EMAIL_RE.sub("[REDACTED_EMAIL]", text)
     return text
 
 
-def sanitize_obj(obj: object, home: str) -> object:
+def sanitize_obj(obj: object, home: str, redactor=redact) -> object:
     """Recursively sanitize strings inside parsed JSON structures."""
     if isinstance(obj, str):
-        return sanitize(obj, home)
+        return sanitize(obj, home, redactor)
     if isinstance(obj, list):
-        return [sanitize_obj(item, home) for item in obj]
+        return [sanitize_obj(item, home, redactor) for item in obj]
     if isinstance(obj, dict):
-        return {key: sanitize_obj(value, home) for key, value in obj.items()}
+        return {key: sanitize_obj(value, home, redactor) for key, value in obj.items()}
     return obj
 
 
-def sanitize_stream(raw: str, home: str) -> str:
+def sanitize_stream(raw: str, home: str, redactor=redact) -> str:
     """Sanitize a JSONL stream line by line; keep non-JSON lines as sanitized text."""
     out: list[str] = []
     for line in raw.splitlines():
@@ -59,11 +63,11 @@ def sanitize_stream(raw: str, home: str) -> str:
             try:
                 parsed = json.loads(stripped)
             except json.JSONDecodeError:
-                out.append(sanitize(line, home))
+                out.append(sanitize(line, home, redactor))
                 continue
-            out.append(json.dumps(sanitize_obj(parsed, home), ensure_ascii=False))
+            out.append(json.dumps(sanitize_obj(parsed, home, redactor), ensure_ascii=False))
         else:
-            out.append(sanitize(line, home))
+            out.append(sanitize(line, home, redactor))
     return "\n".join(out) + ("\n" if raw.endswith("\n") or out else "")
 
 
@@ -82,6 +86,12 @@ def run_case(
     )
 
 
+def _safe_component(value: str, label: str) -> str:
+    if not SAFE_COMPONENT_RE.fullmatch(value) or ".." in value:
+        raise ValueError(f"invalid {label}: {value!r}")
+    return value
+
+
 def write_fixtures(
     out_dir: Path,
     profile: str,
@@ -92,15 +102,22 @@ def write_fixtures(
     home: str,
     extra_env: dict[str, str] | None = None,
 ) -> dict[str, object]:
+    profile = _safe_component(profile, "profile")
+    case = _safe_component(case, "case")
+    redactor = make_redactor([], extra_values=(extra_env or {}).values())
     target = out_dir / profile
     target.mkdir(parents=True, exist_ok=True)
-    (target / f"{case}.jsonl").write_text(sanitize_stream(result.stdout, home), encoding="utf-8")
+    (target / f"{case}.jsonl").write_text(
+        sanitize_stream(result.stdout, home, redactor), encoding="utf-8"
+    )
     meta = {
-        "argv": [sanitize(arg, home) for arg in cmd],
+        "argv": [sanitize(arg, home, redactor) for arg in cmd],
         "exit_code": result.returncode,
         "duration_s": round(duration_s, 3),
-        "stderr_tail": sanitize(result.stderr[-4000:], home).splitlines()[-STDERR_TAIL_LINES:],
-        "env": {key: sanitize(value, home) for key, value in sorted((extra_env or {}).items())},
+        "stderr_tail": sanitize(result.stderr[-4000:], home, redactor).splitlines()[
+            -STDERR_TAIL_LINES:
+        ],
+        "env_keys": sorted((extra_env or {}).keys()),
     }
     (target / f"{case}.meta.json").write_text(
         json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
@@ -133,11 +150,15 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     extra_env = dict(kv.split("=", 1) for kv in args.env)
     home = str(Path.home())
+    redactor = make_redactor([], extra_values=extra_env.values())
     start = time.monotonic()
     try:
         result = run_case(args.cmd, args.cwd, extra_env)
     except subprocess.TimeoutExpired:
-        print(f"TIMEOUT after 600s: {' '.join(args.cmd)}", file=sys.stderr)
+        print(
+            sanitize(f"TIMEOUT after 600s: {' '.join(args.cmd)}", home, redactor),
+            file=sys.stderr,
+        )
         return 124
     duration = time.monotonic() - start
     meta = write_fixtures(

@@ -280,25 +280,31 @@ def test_lease_renewed_during_turn() -> None:
     router, store, _clock = make_router({"slow": SlowExecutor()}, lease_renew_s=0.05)
     setup_session(store, "s1")
     owners: list[str] = []
+    renewals: list[str] = []
     released: list[str] = []
     original_acquire = store.acquire_lease
+    original_renew = store.renew_lease
     original_release = store.release_lease
 
     def spy_acquire(sid, owner, until_ts, now_ts):
         owners.append(owner)
         return original_acquire(sid, owner, until_ts, now_ts)
 
+    def spy_renew(sid, owner, until_ts):
+        renewals.append(owner)
+        return original_renew(sid, owner, until_ts)
+
     def spy_release(sid, owner):
         released.append(owner)
         return original_release(sid, owner)
 
     store.acquire_lease = spy_acquire  # type: ignore[method-assign]
+    store.renew_lease = spy_renew  # type: ignore[method-assign]
     store.release_lease = spy_release  # type: ignore[method-assign]
     asyncio.run(router.turn("s1", "hi", _need()))
     assert owners, "lease acquired (CAS)"
     first = owners[0]
-    renewals = owners[1:]
-    assert len(renewals) >= 2 and all(o == first for o in renewals)  # >= 2 renewals, same owner
+    assert len(renewals) >= 2 and all(o == first for o in renewals)  # same owner
     assert released == [first]  # owner-checked release at the end
 
 

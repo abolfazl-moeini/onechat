@@ -76,10 +76,21 @@ def test_cooldown_command(client: AsfClient) -> None:
     assert client.store.get_cooldown("exec-a") is None
 
 
+def test_capability_inference_for_builder_roles() -> None:
+    from onechat.cli import _resolve_capability
+
+    assert _resolve_capability("builder", "auto") == "code"
+    assert _resolve_capability("code", "auto") == "code"
+    assert _resolve_capability("reviewer", "auto") == "chat"
+    assert _resolve_capability(None, "CODE") == "code"
+
+
 def test_chat_slash_use_switches(client: AsfClient) -> None:
     client.session(workdir=str(Path("/tmp/w")), session_id="chat-test")
     script = "remember 4721\n/use exec-b\nwhat number?\n/status\n/exit\n"
-    result = RUNNER.invoke(cli_module.app, ["chat", "--session", "chat-test"], input=script)
+    result = RUNNER.invoke(
+        cli_module.app, ["chat", "--session", "chat-test", "--workdir", "/tmp/w"], input=script
+    )
     assert result.exit_code == 0, result.output
     prompts = [r.prompt for r in client.executors["exec-b"].requests]  # type: ignore[attr-defined]
     assert any("4721" in p for p in prompts)
@@ -167,7 +178,9 @@ def test_chat_streams_text_events(client: AsfClient, monkeypatch) -> None:
 def test_status_shows_last_executor(client: AsfClient) -> None:
     client.session(workdir=str(Path("/tmp/w")), session_id="st")
     script = "hello\n/status\n/exit\n"
-    result = RUNNER.invoke(cli_module.app, ["chat", "--session", "st"], input=script)
+    result = RUNNER.invoke(
+        cli_module.app, ["chat", "--session", "st", "--workdir", "/tmp/w"], input=script
+    )
     assert result.exit_code == 0, result.output
     assert "exec-a" in result.output  # /status shows the executor that answered
 

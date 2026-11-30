@@ -14,7 +14,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from .config import BenchmarkConfig, BenchmarkTarget
-from .redact import redact
+from .redact import make_redactor, redact
 from .store import Store
 
 ProbeFn = Callable[[str, float], tuple[bool, float, str]]
@@ -60,7 +60,7 @@ def http_probe(
     t0 = time.monotonic()
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
+            raw = resp.read(65536).decode("utf-8", errors="replace")
             dt = time.monotonic() - t0
             data = json.loads(raw)
             if not isinstance(data, dict) or not data.get("candidates"):
@@ -94,6 +94,7 @@ def _eval_target(
     dt: float,
     detail: str,
     max_latency_s: float,
+    redactor: Callable[[str], str] = redact,
 ) -> BenchmarkResult:
     if ok and dt <= max_latency_s:
         return BenchmarkResult(
@@ -122,17 +123,50 @@ def _eval_target(
         latency_s=round(dt, 3) if dt > 0 else None,
         enabled_override=0,
         priority_override=None,
-        detail=redact(detail),
+        detail=redactor(detail),
     )
 
 
 def _rank_results(results: list[BenchmarkResult], mode: str) -> None:
-    if mode != "fastest":
-        return
     healthy = [r for r in results if r.status == "healthy"]
-    healthy.sort(key=lambda r: r.latency_s if r.latency_s is not None else 999.0)
+    if mode == "fastest":
+        healthy.sort(key=lambda r: r.latency_s if r.latency_s is not None else 999.0)
     for idx, r in enumerate(healthy):
         r.priority_override = idx
+    for r in results:
+        if r.status != "healthy":
+            r.priority_override = None
+
+
+def _invalid_target(target: BenchmarkTarget, detail: str) -> BenchmarkResult:
+    return BenchmarkResult(
+        executor_id=target.executor_id,
+        model=target.model,
+        status="error",
+        latency_s=None,
+        enabled_override=0,
+        priority_override=None,
+        detail=detail,
+    )
+
+
+def _target_is_proxy_backed(
+    target: BenchmarkTarget, config: BenchmarkConfig, specs: dict[str, Any] | None
+) -> str | None:
+    """Reject targets that the local proxy cannot actually represent."""
+    if specs is None:
+        return None
+    spec = specs.get(target.executor_id)
+    if spec is None:
+        return "unknown executor target"
+    if spec.kind != "api":
+        return "benchmark target must be an API/proxy-backed executor"
+    if spec.model.removesuffix(":free") != target.model.removesuffix(":free"):
+        return "target model does not match executor model"
+    endpoint = config.endpoint.rstrip("/")
+    if not spec.base_url or not spec.base_url.rstrip("/").startswith(endpoint):
+        return "executor base_url does not match benchmark endpoint"
+    return None
 
 
 def _probe_target(
@@ -140,7 +174,12 @@ def _probe_target(
     config: BenchmarkConfig,
     probe: ProbeFn,
     available_fn: Callable[[str], bool] | None = None,
+    specs: dict[str, Any] | None = None,
+    redactor: Callable[[str], str] = redact,
 ) -> BenchmarkResult:
+    invalid = _target_is_proxy_backed(target, config, specs)
+    if invalid:
+        return _invalid_target(target, invalid)
     if available_fn is not None and not available_fn(target.executor_id):
         return BenchmarkResult(
             executor_id=target.executor_id,
@@ -149,7 +188,7 @@ def _probe_target(
             latency_s=None,
             enabled_override=0,
             priority_override=None,
-            detail="executor unavailable (binary missing)",
+            detail="executor unavailable (binary/key missing)",
         )
     ok, dt, detail = probe(target.model, config.timeout_s)
     is_retryable = (not ok and not _is_non_retryable_error(detail)) or (
@@ -157,7 +196,7 @@ def _probe_target(
     )
     if is_retryable:
         ok, dt, detail = probe(target.model, config.timeout_s)
-    return _eval_target(target, ok, dt, detail, config.max_latency_s)
+    return _eval_target(target, ok, dt, detail, config.max_latency_s, redactor)
 
 
 def run_benchmark(
@@ -165,24 +204,35 @@ def run_benchmark(
     store: Store,
     probe_fn: ProbeFn | None = None,
     available_fn: Callable[[str], bool] | None = None,
+    specs: dict[str, Any] | None = None,
+    redactor: Callable[[str], str] = redact,
 ) -> BenchmarkReport:
     """Execute latency probe for all targets, persist overrides in SQLite, and return report."""
     probe = probe_fn or (lambda m, t: http_probe(m, t, endpoint=config.endpoint))
-    with ThreadPoolExecutor(max_workers=max(1, len(config.targets))) as pool:
+    workers = max(1, min(len(config.targets), 8))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         results = list(
-            pool.map(lambda t: _probe_target(t, config, probe, available_fn), config.targets)
+            pool.map(
+                lambda t: _probe_target(t, config, probe, available_fn, specs, redactor),
+                config.targets,
+            )
         )
     _rank_results(results, config.selection_mode)
 
-    for r in results:
-        store.set_executor_override(
-            executor_id=r.executor_id,
-            status=r.status,
-            enabled_override=r.enabled_override,
-            priority_override=r.priority_override,
-            latency_s=r.latency_s,
-            detail=r.detail,
-        )
+    store.replace_executor_overrides(
+        [
+            {
+                "executor_id": r.executor_id,
+                "status": r.status,
+                "enabled_override": r.enabled_override,
+                "priority_override": r.priority_override,
+                "latency_s": r.latency_s,
+                "detail": r.detail,
+            }
+            for r in results
+        ],
+        [t.executor_id for t in config.targets],
+    )
 
     healthy = [r for r in results if r.status == "healthy" and r.priority_override is not None]
     healthy.sort(key=lambda r: r.priority_override if r.priority_override is not None else 999)
@@ -202,12 +252,17 @@ def run_benchmark(
 
 def run_client_benchmark(client: Any) -> BenchmarkReport:
     """Run benchmark using a configured AsfClient and its executor availability."""
+    specs = {spec.id: spec for spec in client.config.executors}
+    env_names = sorted({spec.api_key_env for spec in specs.values() if spec.api_key_env})
+    redactor = make_redactor(env_names)
     return run_benchmark(
         client.config.benchmark,
         client.store,
         available_fn=lambda eid: bool(
             (ex := client.executors.get(eid)) is not None and ex.available()
         ),
+        specs=specs,
+        redactor=redactor,
     )
 
 

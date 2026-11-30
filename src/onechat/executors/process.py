@@ -21,6 +21,7 @@ STDERR_TAIL_BYTES = 4096
 KILL_GRACE_S = 5.0
 STDOUT_CHUNK_BYTES = 65536
 MAX_LINE_BYTES = 4 * 1024 * 1024
+MAX_STDOUT_TOTAL_BYTES = 8 * 1024 * 1024
 _SOFT_PIPE_ERRORS = (BrokenPipeError, ConnectionResetError)
 
 
@@ -72,10 +73,18 @@ class AsyncProcessRunner:
         )
         stdout_lines: list[str] = []
         stderr_buf = bytearray()
+        stdout_budget = [MAX_STDOUT_TOTAL_BYTES]
         timed_out = False
         try:
             await self._run_with_watchdogs(
-                proc, stdin, on_line, stdout_lines, stderr_buf, timeout_s, inactivity_timeout_s
+                proc,
+                stdin,
+                on_line,
+                stdout_lines,
+                stderr_buf,
+                timeout_s,
+                inactivity_timeout_s,
+                stdout_budget,
             )
         except TimeoutError:
             timed_out = True
@@ -99,10 +108,11 @@ class AsyncProcessRunner:
         stderr_buf: bytearray,
         timeout_s: int,
         inactivity_s: float | None,
+        stdout_budget: list[int],
     ) -> None:
         last_active = [time.monotonic()]
         drive_task = asyncio.ensure_future(
-            self._drive(proc, stdin, on_line, stdout_lines, stderr_buf, last_active)
+            self._drive(proc, stdin, on_line, stdout_lines, stderr_buf, last_active, stdout_budget)
         )
         wall_deadline = time.monotonic() + timeout_s
         try:
@@ -120,6 +130,11 @@ class AsyncProcessRunner:
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(asyncio.shield(drive_task), timeout=step)
             await drive_task
+        except (TimeoutError, asyncio.CancelledError):
+            raise
+        except Exception:
+            await self._terminate_group(proc)  # parser/pump failure: stop the child too
+            raise
         finally:
             if not drive_task.done():
                 drive_task.cancel()
@@ -134,19 +149,38 @@ class AsyncProcessRunner:
         stdout_lines: list[str],
         stderr_buf: bytearray,
         last_active: list[float] | None = None,
+        stdout_budget: list[int] | None = None,
     ) -> None:
         """stdin feed, both pumps and proc.wait() run concurrently (no pipe deadlocks)."""
         feed = asyncio.ensure_future(self._feed_stdin(proc, stdin))
         pump_out = asyncio.ensure_future(
-            self._pump_lines(proc.stdout, on_line, stdout_lines, last_active)
+            self._pump_lines(proc.stdout, on_line, stdout_lines, last_active, stdout_budget)
         )
         pump_err = asyncio.ensure_future(self._pump_stderr(proc.stderr, stderr_buf, last_active))
-        results = await asyncio.gather(
-            pump_out, pump_err, feed, proc.wait(), return_exceptions=True
-        )
-        for exc in results[:3]:
-            if isinstance(exc, Exception) and not isinstance(exc, _SOFT_PIPE_ERRORS):
-                raise exc
+        wait_task = asyncio.ensure_future(proc.wait())
+        pumps = {feed, pump_out, pump_err}
+        try:
+            while pumps or not wait_task.done():
+                watch = set(pumps)
+                if not wait_task.done():
+                    watch.add(wait_task)
+                done, _ = await asyncio.wait(watch, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    if task is wait_task:
+                        continue
+                    pumps.discard(task)
+                    exc = task.exception()
+                    if isinstance(exc, Exception) and not isinstance(exc, _SOFT_PIPE_ERRORS):
+                        raise exc  # fail fast: the child is terminated by the caller
+        finally:
+            for task in pumps:
+                task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await asyncio.gather(*pumps, return_exceptions=True)
+            if not wait_task.done():
+                wait_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await wait_task
 
     async def _feed_stdin(self, proc: asyncio.subprocess.Process, stdin_text: str | None) -> None:
         if stdin_text is None or proc.stdin is None:
@@ -164,6 +198,7 @@ class AsyncProcessRunner:
         on_line: Callable[[str], None],
         sink: list[str],
         last_active: list[float] | None = None,
+        budget: list[int] | None = None,
     ) -> None:
         """65536-byte chunked reads: split on newlines, cap a single line at 4 MiB."""
         if stream is None:
@@ -181,10 +216,16 @@ class AsyncProcessRunner:
                     raw, _, buf = buf.partition(b"\n")
                 else:  # pathological unterminated line: emit capped chunk, keep memory bounded
                     raw, buf = buf[:MAX_LINE_BYTES], buf[MAX_LINE_BYTES:]
+                if budget is not None and budget[0] <= 0:
+                    continue
                 line = raw.decode("utf-8", errors="replace").rstrip("\r")
+                if budget is not None:
+                    budget[0] -= len(raw) + 1
                 sink.append(line)
                 on_line(line)
         if buf:
+            if budget is not None and budget[0] <= 0:
+                return
             line = buf.decode("utf-8", errors="replace").rstrip("\r")
             sink.append(line)
             on_line(line)
@@ -207,22 +248,21 @@ class AsyncProcessRunner:
 
     async def _terminate_group(self, proc: asyncio.subprocess.Process) -> None:
         import contextlib
+        import os
 
         try:
-            import os
-
             os.killpg(proc.pid, signal.SIGTERM)
         except (ProcessLookupError, PermissionError, AttributeError):
             with contextlib.suppress(ProcessLookupError):
                 proc.terminate()
-        try:
+        with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(proc.wait(), timeout=KILL_GRACE_S)
-        except TimeoutError:
-            try:
-                import os
-
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError, AttributeError):
-                with contextlib.suppress(ProcessLookupError):
-                    proc.kill()
-            await proc.wait()
+        # The leader may have exited while descendants ignored SIGTERM; kill the group
+        # unconditionally so an orphaned coding agent cannot keep mutating the workspace.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, AttributeError):
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(proc.wait(), timeout=KILL_GRACE_S)

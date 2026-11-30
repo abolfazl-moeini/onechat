@@ -30,6 +30,44 @@ _QUOTA_RE = re.compile(
     re.I,
 )
 _STDIN_SWITCH_CHARS = 32768
+_MAX_ARGV_PROMPT_BYTES = 128 * 1024
+_UNSAFE_TRUE = {"1", "true", "yes", "on"}
+_SAFE_ENV_KEYS = frozenset(
+    {
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "PATH",
+        "SHELL",
+        "TERM",
+        "TMPDIR",
+        "PWD",
+        "SSH_AUTH_SOCK",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+    }
+)
+
+
+def unsafe_auto_allowed() -> bool:
+    """Permissive CLI flags require an explicit opt-in."""
+    return os.environ.get("ONECHAT_ALLOW_UNSAFE", "").strip().lower() in _UNSAFE_TRUE
+
+
+def _child_env(spec: ExecutorSpec) -> dict[str, str]:
+    """Minimal environment by default; opt into full inheritance per executor."""
+    if spec.inherit_env:
+        env = dict(os.environ)
+    else:
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if key in _SAFE_ENV_KEYS or key.startswith("LC_")
+        }
+    env.pop("ONECHAT_SESSION_ID", None)
+    env.update(spec.env)
+    return env
 
 
 def _effort_flags(profile: CliProfile, prompt: str, spec: ExecutorSpec | None = None) -> list[str]:
@@ -71,6 +109,8 @@ def build_argv(
         "workdir": resolved_workdir,
     }
     via_stdin = profile.prompt_via == "stdin"
+    if not via_stdin and len(req.prompt.encode("utf-8")) > _MAX_ARGV_PROMPT_BYTES:
+        raise ValueError("prompt exceeds the safe argv limit; use a profile with prompt_via: stdin")
     flag_like = req.prompt.startswith("-")
     effort_args = _effort_flags(profile, req.prompt, spec)
     has_effort = any(
@@ -80,13 +120,15 @@ def build_argv(
     for element in template:
         if element == "{auto}":
             argv.extend(profile.auto)
+            if unsafe_auto_allowed():
+                argv.extend(profile.unsafe_auto)
             if effort_args and not has_effort:
                 argv.extend(effort_args)
             continue
         if element == "{prompt}":
             if via_stdin:
                 continue  # prompt rides stdin
-            if flag_like and _prompt_is_positional(argv):
+            if flag_like and profile.prompt_separator and _prompt_is_positional(argv):
                 argv.append("--")
         argv.append(_PLACEHOLDER_RE.sub(lambda m: values[m.group(1)], element))
     return argv, req.prompt if via_stdin else None
@@ -142,8 +184,7 @@ class CliExecutor:
             stream = StreamParser(self.profile.parser)  # unknown parser: honest ERROR (T07)
             template_argv, stdin_prompt = build_argv(self.profile, self.spec, req)
             argv = [self.profile.binary, *template_argv]
-            env = dict(os.environ)
-            env.update(self.spec.env)
+            env = _child_env(self.spec)
             env["ONECHAT_WORKDIR"] = str(workdir_path)
             if req.native_session_id:
                 env["ONECHAT_SESSION_ID"] = req.native_session_id
@@ -174,7 +215,7 @@ class CliExecutor:
             if on_event is not None:
                 for event in stream.feed(line):  # O(N): each line parsed exactly once (T07)
                     with contextlib.suppress(Exception):
-                        on_event(event)
+                        on_event(event.model_copy(update={"text": self._redact(event.text)}))
             else:
                 stream.feed(line)
 
@@ -215,7 +256,10 @@ class CliExecutor:
         return self._classify_failure(proc, parsed, duration)
 
     def _classify_failure(self, proc: ProcResult, parsed, duration: float) -> TurnResult:
-        error_text = " ".join(p for p in (parsed.error, proc.stderr_tail) if p).strip()
+        stdout_tail = "\n".join(proc.stdout_lines[-50:])[-8000:]
+        error_text = " ".join(
+            part for part in (parsed.error, proc.stderr_tail, stdout_tail) if part
+        ).strip()
         lowered = error_text.lower()
         native = parsed.session_id
         base = dict(

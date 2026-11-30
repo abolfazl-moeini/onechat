@@ -41,7 +41,7 @@ flowchart LR
 
 - **Same backend next turn?** Uses native session resume (`--resume`) for zero extra token overhead.
 - **Switched to a different backend?** Injects a bounded `<asf-handoff>` summary + recent turns + current git status/diff so the new model picks up seamlessly.
-- **Zero secrets stored:** API keys are read strictly from environment variables (`os.environ` or `~/.onechat/env`) and automatically redacted from logs, errors, and SQLite.
+- **No secrets in config:** API keys are read from environment variables (`os.environ` or `~/.onechat/env`) and redacted from logs, errors, and SQLite on a best-effort basis. Conversation history is stored in plaintext SQLite (directory `0700`, files `0600`); do not paste secrets into prompts.
 
 ---
 
@@ -73,7 +73,7 @@ onechat doctor
 onechat chat
 
 # 3. Run a single turn in a persistent session
-onechat run "Find why tests/test_auth.py is flaky" --session my-debug
+onechat run "Find why tests/test_auth.py is flaky" --session my-debug --capability code
 
 # 4. Inspect executor pool, cooldowns, and session history
 onechat executors list
@@ -91,16 +91,18 @@ Inside `onechat chat`:
 
 ## Configuration (`~/.onechat/config.yaml`)
 
-`onechat` works out of the box with defaults, and deep-merges `~/.onechat/config.yaml` (or `$ONECHAT_CONFIG`).
+`onechat` ships with built-in CLI profiles and safe defaults. Add at least one executor to your config to start chatting; it deep-merges `~/.onechat/config.yaml` (or `$ONECHAT_CONFIG`).
 
 ```yaml
 db_path: ~/.onechat/onechat.db
 
-# Optional: define your prioritized executor pool (free -> subscription -> paid)
+# Required: define your prioritized executor pool (free -> subscription -> paid)
 executors:
   - id: codex-main
     kind: cli
     profile: codex
+    model: gpt-5-codex
+    family: openai
     tier: 3
     cost: subscription
     capabilities: [chat, code]
@@ -108,6 +110,8 @@ executors:
   - id: claude-main
     kind: cli
     profile: claude
+    model: claude-sonnet-4-5
+    family: anthropic
     tier: 3
     cost: subscription
     capabilities: [chat, code]
@@ -115,6 +119,8 @@ executors:
   - id: gemini-cli
     kind: cli
     profile: gemini
+    model: gemini-2.5-pro
+    family: google
     tier: 2
     cost: free
     capabilities: [chat, code]
@@ -124,6 +130,7 @@ executors:
     base_url: https://api.groq.com/openai/v1
     model: llama-3.3-70b-versatile
     api_key_env: GROQ_API_KEY
+    family: meta
     tier: 2
     cost: free
     capabilities: [chat]
@@ -133,15 +140,17 @@ executors:
     base_url: https://openrouter.ai/api/v1
     model: qwen/qwen3-coder:free
     api_key_env: OPENROUTER_API_KEY
+    family: qwen
     tier: 3
     cost: free
-    capabilities: [chat, code]
+    capabilities: [chat]
 
   # Hard skill gate: never pick this model for an unrelated prompt.
   - id: wp-specialist
     kind: cli
     profile: opencode
     model: openrouter/nvidia/nemotron-3.5-super-vl-120b-a12b
+    family: nvidia
     tier: 2
     cost: free
     capabilities: [chat]
@@ -151,6 +160,7 @@ executors:
 tier_policy:
   cost_order: [free, subscription, paid]
   allow_paid: false
+  max_tier: 4
   max_keywords: [lock-free, distributed consensus, compiler]
 
 cooldown:
@@ -182,6 +192,12 @@ roles:
 - `reasoning_effort: low|medium|high|xhigh|max` overrides the per-turn default for Codex
   and Claude/agy, and appends `#<effort>` to OpenCode models that do not already carry a
   variant.
+- Packaged CLI profiles are approval-required by default. Permissive/YOLO flags are
+  opt-in: set `ONECHAT_ALLOW_UNSAFE=1` to enable them.
+- CLI children receive a minimal environment by default. Set `inherit_env: true` on an
+  executor only when a backend genuinely needs the full parent environment.
+- Use `--capability code` (or a `builder`/`code` role) for coding turns; the SDK default
+  remains `capability="chat"`.
 
 ---
 
@@ -198,6 +214,10 @@ reply1 = session.ask_sync("Summarize the architecture of src/")
 print(f"[{reply1.executor_id}] {reply1.text}")
 
 # Turn 2: force a switch or let failover handle quota automatically
-reply2 = session.ask_sync("Now write unit tests for the config loader", executor="claude-main")
+reply2 = session.ask_sync(
+    "Now write unit tests for the config loader",
+    executor="claude-main",
+    capability="code",
+)
 print(f"[{reply2.executor_id}] {reply2.text}")
 ```

@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from .contracts import ExecutorSpec
 
@@ -83,17 +83,22 @@ STRUCTURAL_TASKS: frozenset[str] = frozenset(
     {"plan", "spec", "summarize", "digest", "research", "audit"}
 )
 
+# Whole-word short aliases are safe to detect (the scanner already matches whole words).
+SAFE_SHORT_ALIASES: frozenset[str] = frozenset({"js", "ts", "py", "go", "sh", "rs", "wp"})
+
 
 class SkillRoutingConfig(BaseModel):
     """Configuration for skill-based routing."""
 
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
     enabled: bool = True
-    default_score: float = 50.0
-    weak_threshold: float = 40.0
-    role_bonus: float = 5.0
-    benchmark_bonus: float = 5.0
+    default_score: float = Field(default=50.0, ge=0)
+    weak_threshold: float = Field(default=40.0, ge=0)
+    role_bonus: float = Field(default=5.0, ge=0)
+    benchmark_bonus: float = Field(default=5.0, ge=0)
     auto_detect: bool = True
-    detect_on_structural: bool = False
+    detect_on_structural: bool = True
     aliases: dict[str, str] = Field(default_factory=dict)
     extension_skills: dict[str, str] = Field(default_factory=dict)
     marker_skills: dict[str, str] = Field(default_factory=dict)
@@ -110,13 +115,21 @@ class CandidateScore(BaseModel):
 
 
 def canonicalize_skill(skill: str, extra_aliases: dict[str, str] | None = None) -> str:
-    """Normalize a skill token to its canonical form."""
-    s = skill.strip().lower()
-    if extra_aliases:
-        low_extra = {k.strip().lower(): v.strip().lower() for k, v in extra_aliases.items()}
-        if s in low_extra:
-            return CANONICAL_ALIASES.get(low_extra[s], low_extra[s])
-    return CANONICAL_ALIASES.get(s, s)
+    """Normalize a skill token to its canonical form, following alias chains safely."""
+    current = skill.strip().lower()
+    aliases = (
+        {k.strip().lower(): v.strip().lower() for k, v in extra_aliases.items()}
+        if extra_aliases
+        else {}
+    )
+    seen: set[str] = set()
+    while current not in seen:
+        seen.add(current)
+        target = aliases.get(current) or CANONICAL_ALIASES.get(current)
+        if target is None or target == current:
+            break
+        current = target
+    return current
 
 
 def _canon_score_map(
@@ -144,9 +157,10 @@ def resolve_model_scores(
     for k in sorted(norm_scores, key=len):
         if k in m_clean or k in m_base:
             resolved.update(norm_scores[k])
-    for k in (m_clean, m_base):
-        if k in norm_scores:
-            resolved.update(norm_scores[k])
+    if m_base in norm_scores:
+        resolved.update(norm_scores[m_base])
+    if m_clean in norm_scores:
+        resolved.update(norm_scores[m_clean])
     if spec_model_key:
         mk = spec_model_key.removesuffix(":free").strip().lower()
         if mk in norm_scores:
@@ -187,14 +201,14 @@ def detect_skills(
     found: set[str] = set()
     for lang in re.findall(r"```([a-zA-Z0-9_\-]+)", prompt):
         found.add(canonicalize_skill(lang, c.aliases))
-    _scan_extensions(prompt, c, found)
-    _scan_keywords(prompt, c, found)
-    if not found and workdir and workdir.exists():
+    masked = _scan_extensions(prompt, c, found)
+    _scan_keywords(masked, c, found)
+    if workdir and workdir.exists():
         _scan_workdir(workdir, c, found)
     return tuple(sorted(found))
 
 
-def _scan_extensions(prompt: str, c: SkillRoutingConfig, found: set[str]) -> None:
+def _scan_extensions(prompt: str, c: SkillRoutingConfig, found: set[str]) -> str:
     ext_map = {**DEFAULT_EXTENSIONS, **c.extension_skills}
     masked = prompt
     for ext, sk in sorted(ext_map.items(), key=lambda x: -len(x[0])):
@@ -202,6 +216,7 @@ def _scan_extensions(prompt: str, c: SkillRoutingConfig, found: set[str]) -> Non
         if pat.search(masked):
             found.add(canonicalize_skill(sk, c.aliases))
             masked = pat.sub(" ", masked)
+    return masked
 
 
 def _scan_keywords(prompt: str, c: SkillRoutingConfig, found: set[str]) -> None:
@@ -210,7 +225,7 @@ def _scan_keywords(prompt: str, c: SkillRoutingConfig, found: set[str]) -> None:
     for k, v in c.aliases.items():
         alias_pool[k.strip().lower()] = v
     for alias_key, canon in alias_pool.items():
-        if len(alias_key) > 2 and alias_key in words:
+        if alias_key in words and (len(alias_key) > 2 or alias_key in SAFE_SHORT_ALIASES):
             found.add(canonicalize_skill(canon, c.aliases))
 
 

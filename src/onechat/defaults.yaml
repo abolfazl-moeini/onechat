@@ -16,21 +16,22 @@ cooldown:
   auth_cooldown_s: 86400
   share_profile_cooldown: true
 tier_policy:
-  min_tier: 2
-  max_tier: 2
+  min_tier: 1
+  max_tier: 4
   by_task_kind:
-    summarize: 2
-    research: 2
+    summarize: 1
+    research: 1
     digest: 2
     fix: 2
     test: 2
     code: 2
-    plan: 2
-    spec: 2
-    review: 2
+    plan: 3
+    spec: 3
+    review: 3
   chat_default: 2
-  high_keywords: [deepswe, automationbench]
-  escalate_every: 0
+  high_keywords: [architecture, design, security, race condition, migration, root cause]
+  max_keywords: []
+  escalate_every: 2
   cost_order: [free, subscription, paid]
   allow_paid: false
 roles:

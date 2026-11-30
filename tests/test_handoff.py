@@ -40,12 +40,12 @@ def test_brief_with_prompt() -> None:
 
 
 def test_brief_truncates_oldest_first() -> None:
-    cfg = HandoffConfig(brief_max_chars=400, turn_max_chars=50)
+    cfg = HandoffConfig(brief_max_chars=500, turn_max_chars=50)
     turns = [turn(i, "user", f"turn number {i} " + "x" * 40) for i in range(6)]
     brief = handoff_brief(session(), turns, "", False, cfg)
     assert "turn number 5" in brief
     assert "turn number 0" not in brief  # oldest dropped first
-    assert len(brief) < 400 + 300  # prompt-free brief stays near budget
+    assert len(brief) <= 500
 
 
 def test_interrupted_note() -> None:
@@ -104,6 +104,41 @@ def test_compaction_triggers_over_threshold() -> None:
     assert "recent reply" not in calls[0]  # only older-than-recent turns compacted
 
 
+def test_compaction_summarizes_full_turn_text_not_the_truncated_preview() -> None:
+    from onechat.handoff import maybe_compact
+
+    cfg = HandoffConfig(
+        compact_threshold_chars=50, turn_max_chars=10, brief_max_chars=40_000, recent_turns=1
+    )
+    turns = [turn(0, "user", "x" * 5000), turn(1, "user", "recent")]
+    calls: list[str] = []
+
+    async def summarize(text: str) -> str:
+        calls.append(text)
+        return "S"
+
+    result = asyncio.run(
+        maybe_compact(session(summary=None, summary_upto=0), turns, cfg, summarize)
+    )
+    assert result is not None and result[1] == 0
+    assert "x" * 5000 in calls[0]
+
+
+def test_blank_compaction_summary_does_not_advance_upto() -> None:
+    from onechat.handoff import maybe_compact
+
+    cfg = HandoffConfig(compact_threshold_chars=10, recent_turns=1)
+    turns = [turn(0, "user", "z" * 100), turn(1, "user", "recent")]
+
+    async def summarize(_text: str) -> str:
+        return "   "
+
+    assert (
+        asyncio.run(maybe_compact(session(summary=None, summary_upto=0), turns, cfg, summarize))
+        is None
+    )
+
+
 def test_compaction_updates_summary_upto() -> None:
     """After compaction the stored summary_upto must cover exactly the summarized turns."""
     cfg = HandoffConfig(compact_threshold_chars=50, recent_turns=2)
@@ -141,23 +176,23 @@ def test_compaction_skips_already_summarized() -> None:
 
 def test_delta_brief_respects_brief_max_chars_and_recent_turns() -> None:
     """T11: delta keeps only the newest `recent_turns` missed turns within the budget."""
-    cfg = HandoffConfig(recent_turns=2, brief_max_chars=300, turn_max_chars=60)
+    cfg = HandoffConfig(recent_turns=2, brief_max_chars=500, turn_max_chars=60)
     missed = [turn(i, "user", f"delta number {i} " + "y" * 40) for i in range(5)]
     delta = delta_brief(missed, "", cfg)
     assert "delta number 4" in delta and "delta number 3" in delta  # newest kept
     assert "delta number 0" not in delta  # older than recent_turns dropped
-    assert len(delta) < 300 + 200  # header overhead only
+    assert len(delta) <= 500
 
 
 def test_handoff_brief_truncates_summary_before_dropping_recent_turns() -> None:
     """T11: an oversized summary is cut to half budget BEFORE recent turns are dropped."""
-    cfg = HandoffConfig(recent_turns=3, brief_max_chars=600, turn_max_chars=40)
+    cfg = HandoffConfig(recent_turns=3, brief_max_chars=2000, turn_max_chars=40)
     turns = [turn(i, "user", f"keep number {i} " + "z" * 30) for i in range(3)]
     big_summary = "S" * 2000
     brief = handoff_brief(session(summary=big_summary), turns, "", False, cfg)
     assert "keep number 0" in brief and "keep number 2" in brief  # turns survive
     assert big_summary not in brief  # summary truncated, not the turns
-    assert len(brief) < 600 + 300
+    assert len(brief) <= 2000
 
 
 def test_handoff_brief_recent_turns_zero_returns_no_turns() -> None:
@@ -224,3 +259,20 @@ def test_api_messages_truncates_oversized_summary() -> None:
     msgs = api_messages(session(summary="S" * 5000, summary_upto=-1), turns, "FINAL", cfg)
     assert len(msgs[0].content) <= 550
     assert any("recent question" in m.content for m in msgs)
+
+
+def test_handoff_brief_is_a_hard_total_budget() -> None:
+    cfg = HandoffConfig(brief_max_chars=500, turn_max_chars=100, recent_turns=10)
+    turns = [turn(i, "user", "x" * 200) for i in range(10)]
+    prompt = "CURRENT PROMPT"
+    brief = handoff_brief(session(), turns, "g" * 500, False, cfg, prompt=prompt)
+    assert brief.endswith(prompt)
+    assert len(brief) - len(prompt) <= 500
+
+
+def test_api_messages_respects_total_content_budget() -> None:
+    cfg = HandoffConfig(brief_max_chars=500, turn_max_chars=1000)
+    turns = [turn(i, "user", "y" * 1000) for i in range(5)]
+    prompt = "FINAL"
+    msgs = api_messages(session(summary="S" * 1000, summary_upto=-1), turns, prompt, cfg)
+    assert sum(len(m.content) for m in msgs) <= 500 + len(prompt)

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
-from onechat.config import load_config
+from onechat.config import TierPolicy, load_config
+from onechat.contracts import Tier
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "config"
 
@@ -26,8 +28,8 @@ def test_workbuddy_profile_loads(tmp_path) -> None:
     assert wb.name == "workbuddy"
     assert wb.binary == "workbuddy"
     assert wb.parser == "claude_stream_json"
-    assert "--permission-mode" in wb.auto
-    assert "bypassPermissions" in wb.auto
+    assert "--permission-mode" in wb.unsafe_auto
+    assert wb.auto == []  # unsafe flags are opt-in
 
 
 def test_auto_loads_home_config_yaml(tmp_path) -> None:
@@ -319,3 +321,58 @@ def test_load_config_reads_skill_routing_and_model_scores_from_yaml(tmp_path) ->
     assert cfg.skill_routing.aliases["svelte"] == "frontend"
     assert cfg.skill_routing.marker_skills["Gemfile"] == "ruby"
     assert cfg.model_scores["nemotron-3.5"] == {"js": 25.0, "rs": 90.0}
+
+
+def test_readme_yaml_example_is_valid_and_enables_max_tier(tmp_path) -> None:
+    text = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
+    block = re.search(r"```yaml\n(.*?)```", text, re.S)
+    assert block is not None
+    user = tmp_path / "config.yaml"
+    user.write_text(block.group(1), encoding="utf-8")
+
+    cfg = load_config(user_path=user, home=tmp_path)
+    assert cfg.tier_policy.max_tier == Tier.MAX
+    assert {e.id for e in cfg.executors} >= {
+        "codex-main",
+        "claude-main",
+        "gemini-cli",
+        "groq-fast",
+        "openrouter-fallback",
+    }
+
+
+def test_rejects_non_mapping_yaml_sections(tmp_path) -> None:
+    user = tmp_path / "config.yaml"
+    user.write_text("tier_policy: [1, 2]\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="tier_policy"):
+        load_config(user_path=user, home=tmp_path)
+
+
+def test_tier_policy_rejects_inverted_bounds() -> None:
+    with pytest.raises(ValidationError, match="min_tier"):
+        TierPolicy(min_tier=Tier.MAX, max_tier=Tier.LOW)
+
+
+def test_shipped_tier_defaults_match_programmatic_defaults(tmp_path) -> None:
+    cfg = load_config(home=tmp_path)
+    assert cfg.tier_policy.model_dump() == TierPolicy().model_dump()
+
+
+def test_env_file_loader_does_not_leak_between_homes(tmp_path, monkeypatch) -> None:
+    import os
+
+    from onechat.config import _ENV_FILE_OWNED, _load_env_file
+
+    key = "ONECHAT_TEST_ENV_ROTATE"
+    monkeypatch.delenv(key, raising=False)
+    _ENV_FILE_OWNED.pop(key, None)
+    first = tmp_path / "first.env"
+    second = tmp_path / "second.env"
+    first.write_text(f"{key}=one\n", encoding="utf-8")
+    second.write_text(f"{key}=two\n", encoding="utf-8")
+    _load_env_file(first)
+    assert os.environ[key] == "one"
+    _load_env_file(second)
+    assert os.environ[key] == "two"
+    monkeypatch.delenv(key, raising=False)
+    _ENV_FILE_OWNED.pop(key, None)

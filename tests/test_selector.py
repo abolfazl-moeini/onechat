@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from onechat.contracts import Capability, CostClass, ExecutorSpec, Tier
 from onechat.selector import Need, TierPolicy, order_candidates, resolve_tier
 
@@ -201,6 +203,19 @@ def test_filter_model_case_insensitive_and_prefers_exact_match() -> None:
     assert cands[2].id == "e_other"
 
 
+def test_no_fallback_model_pin_never_escapes_to_another_model() -> None:
+    specs = [spec("a", 2, model="model-a"), spec("b", 2, model="model-b")]
+    need = Need(model="missing-model", allow_fallback=False, capability=Capability.CHAT)
+    assert order_candidates(need, Tier.MEDIUM, specs, usable_all, POLICY) == []
+
+
+def test_need_rejects_invalid_skill_collections() -> None:
+    with pytest.raises(ValueError, match="skills"):
+        Need(skills={"js": True})
+    with pytest.raises(ValueError, match="skills"):
+        Need(skills=None)
+
+
 def test_promoted_tier4_beats_tier3_on_tier3_turn() -> None:
     s_wb = spec("workbuddy", 3, cost="subscription", priority=2)
     s_hy_promoted = spec("opencode-gemini-hydrogen", 4, cost="free", priority=1)
@@ -232,3 +247,10 @@ def test_clamp_tier_enforces_min_and_max_on_explicit_tier() -> None:
     assert clamp_tier(Tier.HIGH, "hello", policy) == Tier.MEDIUM
     assert clamp_tier(Tier.MEDIUM, "hello", policy) == Tier.MEDIUM
     assert clamp_tier(Tier.LOW, "solve DeepSWE bug", policy) == Tier.HIGH
+
+
+def test_benchmark_high_is_a_lower_bound_not_a_max_downgrade() -> None:
+    from onechat.selector import clamp_tier
+
+    policy = TierPolicy(min_tier=Tier.LOW, max_tier=Tier.MAX)
+    assert clamp_tier(Tier.MAX, "deepswe algorithm review", policy) == Tier.MAX

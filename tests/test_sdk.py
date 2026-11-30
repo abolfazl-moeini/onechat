@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from pathlib import Path
 
+import pytest
 from router_fakes import fake_executors_factory, write_user_config  # noqa: F401
 
 from onechat.contracts import Stop, Tier
@@ -115,11 +117,8 @@ def test_client_close_closes_store(tmp_path: Path) -> None:
     """T12b: close() releases the store — later use is a closed-connection error."""
     client = AsfClient._for_tests(tmp_path, fake_executors_factory(tmp_path))
     client.close()
-    try:
+    with pytest.raises(sqlite3.ProgrammingError):
         client.store.list_sessions()
-        raise AssertionError("store still usable after close()")
-    except Exception:
-        pass  # sqlite3.ProgrammingError or similar
 
 
 def test_ask_once_cleans_up_ephemeral_session(tmp_path: Path) -> None:

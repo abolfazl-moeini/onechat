@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from onechat.contracts import ExecutorSpec, Stop, Tier, Usage
+from onechat.contracts import ExecutorSpec, Limits, Stop, Tier, Usage
 from onechat.quota import QuotaBook, parse_retry_after
 from onechat.store import Store
 
@@ -545,7 +545,7 @@ def test_done_clears_shared_profile_sibling_cooldown(tmp_path) -> None:
     store.close()
 
 
-def test_desktop_profile_generic_error_not_structural(tmp_path) -> None:
+def test_desktop_profile_generic_error_is_not_a_structural_cooldown(tmp_path) -> None:
     from onechat.config import CliProfile
     from onechat.contracts import TurnResult
 
@@ -566,9 +566,7 @@ def test_desktop_profile_generic_error_not_structural(tmp_path) -> None:
         usage=Usage(input_tokens=1, output_tokens=1),
     )
     book.record(s, result, "sess", None, profiles={"autoclaw": profile})
-    cd = store.get_cooldown(s.id)
-    assert cd is not None
-    assert cd["until_ts"] <= clock[0] + 60
+    assert store.get_cooldown(s.id) is None  # ERROR is our fault, never a backend blacklist
     store.close()
 
 
@@ -645,4 +643,27 @@ def test_empty_error_on_cli_is_structural(tmp_path) -> None:
     cd = store.get_cooldown(s.id)
     assert cd is not None
     assert cd["until_ts"] == pytest.approx(clock[0] + 14400, abs=1.0)
+    store.close()
+
+
+def test_cooldown_failure_increments_strikes_and_never_shortens(tmp_path) -> None:
+    store, _quota, clock = _book(tmp_path, policy=k1_policy())
+    s = spec()
+    store.set_cooldown(s.id, clock[0] + 10_000, 3, "quota")
+    store.record_cooldown_failure(s.id, clock[0], 60, [60, 300], "timeout")
+    cd = store.get_cooldown(s.id)
+    assert cd["until_ts"] == pytest.approx(clock[0] + 10_000, abs=1.0)
+    assert cd["strikes"] == 4
+    assert cd["reason"] == "quota"
+    store.close()
+
+
+def test_quota_reservation_blocks_rpm_overcommit(tmp_path) -> None:
+    store, book, clock = _book(tmp_path)
+    s = spec(limits=Limits(rpm=1))
+    first = book.reserve(s, "sess-a", None)
+    assert first is not None
+    assert book.reserve(s, "sess-b", None) is None
+    book.release(first)
+    assert book.reserve(s, "sess-c", None) is not None
     store.close()

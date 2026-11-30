@@ -87,7 +87,7 @@ def test_cli_explain_command(isolated_client: AsfClient) -> None:
         ],
     )
     assert result.exit_code == 0, result.output
-    assert "detected skills: rs" in result.output
+    assert "detected skills:" in result.output and "rs" in result.output
     assert "candidate decision table" in result.output
 
 

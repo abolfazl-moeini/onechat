@@ -4,7 +4,20 @@ import importlib.util
 import sys
 from pathlib import Path
 
+import pytest
+
 _TESTS = Path(__file__).resolve().parent
+
+
+@pytest.fixture(autouse=True)
+def _isolate_home(tmp_path, monkeypatch):
+    """Never read the developer's real ~/.onechat or config env vars during tests."""
+    home = tmp_path / ".test-home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("ONECHAT_CONFIG", raising=False)
+    monkeypatch.delenv("ASF_CONFIG", raising=False)
+    yield
 
 
 def _load_module(name: str, path: Path) -> None:

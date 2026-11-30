@@ -11,6 +11,13 @@ from ..contracts import Event, Usage
 from .parser_formats import Parsed, _cc_usage, _dict_or, _safe_int, _safe_json, _tool_target
 
 
+def _error_text(data: dict) -> str:
+    err = data.get("error")
+    if isinstance(err, dict):
+        return str(err.get("message") or err.get("type") or "gemini error")
+    return str(err or data.get("message") or data.get("content") or "gemini error")
+
+
 class CCFamily:
     """claude-code-like result family: claude, qwen, gemini (+ gemini-native extras)."""
 
@@ -42,6 +49,8 @@ class CCFamily:
             self._message(data)
         elif kind == "stats":  # gemini-native usage shape
             self._stats(data)
+        elif kind == "error":
+            self.error = _error_text(data)
 
     def _add_text(self, text: str) -> None:
         self.texts.append(text)
@@ -63,6 +72,9 @@ class CCFamily:
 
     def _message(self, data: dict) -> None:
         if data.get("role") == "user":
+            return
+        if str(data.get("status") or "").lower() in ("error", "failed") or data.get("error"):
+            self.error = _error_text(data)
             return
         content = (
             data.get("content")

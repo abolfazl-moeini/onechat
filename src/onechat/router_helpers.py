@@ -39,8 +39,23 @@ async def git_state_of(git: Callable[[Path], Any], workdir: Path) -> str:
     return str(result or "")
 
 
-def eligible_specs(need: Need, specs: list[Any], config: RouterConfig) -> list[Any]:
-    """Capability/family/cost-filtered specs (ignores availability) — retry_at hints."""
+def eligible_specs(
+    need: Need,
+    specs: list[Any],
+    config: RouterConfig,
+    tier: Any | None = None,
+) -> list[Any]:
+    """Capability/family/cost/tier-filtered specs (ignores availability) — retry_at hints."""
+    model = need.model.removesuffix(":free").lower() if need.model else None
+
+    def model_ok(s: Any) -> bool:
+        if model is None or need.allow_fallback:
+            return True
+        keys = [str(s.model).lower(), str(s.model).removesuffix(":free").lower()]
+        if s.model_key:
+            keys.append(str(s.model_key).removesuffix(":free").lower())
+        return any(model in key for key in keys)
+
     return [
         s
         for s in specs
@@ -49,6 +64,8 @@ def eligible_specs(need: Need, specs: list[Any], config: RouterConfig) -> list[A
         and (need.avoid_family is None or s.family != need.avoid_family)
         and s.id not in need.exclude
         and (s.cost.value != "paid" or config.tier_policy.allow_paid)
+        and (tier is None or need.executor_id is not None or s.tier >= tier)
+        and model_ok(s)
         and (
             s.id == need.executor_id or skill_allowed(s, need.skills, config.skill_routing.aliases)
         )
@@ -147,20 +164,31 @@ def _native_request(
 
 
 async def _run_summarize_turn(
-    spec: Any, req: Any, executors: dict[str, Any], quota: Any, config: Any, sole: bool
+    spec: Any,
+    req: Any,
+    executors: dict[str, Any],
+    quota: Any,
+    config: Any,
+    sole: bool,
+    run_id: str | None = None,
 ) -> tuple[str | None, Exception | None]:
+    reservation = quota.reserve(spec, "", run_id)
+    if reservation is None:
+        return None, RuntimeError("no summarizer quota slot")
     try:
         result = await executors[spec.id].run(req)
     except Exception as exc:
+        quota.release(reservation)
         return None, exc
     quota.record(
         spec,
         result,
         "",
-        None,
+        run_id,
         sole_usable=sole,
         all_specs=list(config.executors),
         profiles=config.profiles,
+        usage_id=reservation,
     )
     if result.stop.value != "done" or not result.text:
         return None, RuntimeError(result.error or result.stop.value)
@@ -173,6 +201,7 @@ def make_summarizer(
     quota: Any,
     usable: Callable[[Any], bool],
     workdir: Path,
+    run_id: str | None = None,
 ) -> Callable[[str], Any]:
     """CHAT-only summarizer (T12a): records usage, tries fallbacks, raises on all failures."""
     from .contracts import Tier, TurnRequest
@@ -184,7 +213,7 @@ def make_summarizer(
             Need(task_kind="summarize"), Tier.LOW, specs, usable, config.tier_policy
         )
         if not cands:
-            return text[: config.handoff.brief_max_chars]
+            raise RuntimeError("no summarizer available")
         last_error: Exception | None = None
         req = TurnRequest(
             prompt=f"Summarize this conversation in <=500 words:\n{text}",
@@ -193,7 +222,7 @@ def make_summarizer(
         )
         for spec in cands[:2]:
             text_out, err = await _run_summarize_turn(
-                spec, req, executors, quota, config, len(cands) <= 1
+                spec, req, executors, quota, config, len(cands) <= 1, run_id
             )
             if text_out is not None:
                 return text_out
@@ -248,7 +277,13 @@ def apply_executor_overrides(
 
 
 def advance_native(
-    store: Any, session_id: str, spec: Any, result: Any, assistant_idx: int, resumed: bool
+    store: Any,
+    session_id: str,
+    spec: Any,
+    result: Any,
+    assistant_idx: int,
+    resumed: bool,
+    owner: str | None = None,
 ) -> list[str]:
     """Update native session mapping and return any continuity drift warnings."""
     warnings: list[str] = []
@@ -262,12 +297,14 @@ def advance_native(
                 )
                 logger.warning(msg)
                 warnings.append(msg)
-        store.set_native(session_id, spec.id, result.native_session_id, assistant_idx)
+        store.set_native(session_id, spec.id, result.native_session_id, assistant_idx, owner=owner)
         return warnings
     if resumed:
         native = store.get_native(session_id, spec.id)
         if native is not None and native["native_id"]:
-            store.set_native(session_id, spec.id, str(native["native_id"]), assistant_idx)
+            store.set_native(
+                session_id, spec.id, str(native["native_id"]), assistant_idx, owner=owner
+            )
     elif spec.kind == "cli":
         msg = f"warning: {spec.id} returned no native_session_id on fresh turn in {session_id}"
         logger.warning(msg)
@@ -302,7 +339,7 @@ def select_candidates(
         skill_cfg=config.skill_routing,
         model_scores=config.model_scores,
     )
-    eligible = eligible_specs(eff_need, specs, config)
+    eligible = eligible_specs(eff_need, specs, config, tier=tier)
     return cands, eligible, roles, eff_need
 
 

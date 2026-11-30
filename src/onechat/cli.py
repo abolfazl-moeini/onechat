@@ -6,6 +6,7 @@ import json
 import sys
 import threading
 import time
+from atexit import register
 from collections.abc import Callable
 from pathlib import Path
 
@@ -30,7 +31,19 @@ _SKILL_OPT = typer.Option(None, "--skill", help="required skill(s)")
 
 
 def _client(config_path: Path | None = None) -> AsfClient:
-    return AsfClient(config_path=config_path)
+    client = AsfClient(config_path=config_path)
+    register(client.close)  # short-lived CLI: release SQLite deterministically at exit
+    return client
+
+
+def _resolve_capability(role: str | None, capability: str) -> str:
+    """Shared capability inference: builder/code roles are coding turns by default."""
+    value = capability.strip().lower()
+    if value == "auto":
+        return "code" if role in ("builder", "code") else "chat"
+    if value not in ("chat", "code"):
+        raise typer.BadParameter("capability must be chat, code, or auto")
+    return value
 
 
 def _run_progress_logger(quiet: bool) -> tuple[Callable[[Event], None], Callable[[], None]]:
@@ -68,6 +81,7 @@ def run(
     tier: str = typer.Option("auto", "--tier"),
     executor: str | None = typer.Option(None, "--executor"),
     role: str | None = typer.Option(None, "--role"),
+    capability: str = typer.Option("auto", "--capability", help="chat|code|auto"),
     model: str | None = typer.Option(None, "--model"),
     skill: list[str] | None = _SKILL_OPT,
     json_output: bool = typer.Option(False, "--json"),
@@ -80,6 +94,7 @@ def run(
     """One turn in a session (auto-continues latest for workdir); prints reply or JSON."""
     client = _client(config_path)
     target = str(workdir.resolve()) if workdir is not None else str(Path.cwd().resolve())
+    cap = _resolve_capability(role, capability)
     on_event, stop_heartbeat = _run_progress_logger(quiet)
     try:
         sess = client.session(
@@ -92,6 +107,7 @@ def run(
             tier=tier,
             executor=executor,
             role=role,
+            capability=cap,
             model=model,
             skills=skill,
             allow_fallback=not no_fallback,
@@ -141,13 +157,16 @@ def executors_list(config_path: Path | None = _CONFIG_OPT) -> None:
 
 @executors_app.command("test")
 def executors_test(executor_id: str, config_path: Path | None = _CONFIG_OPT) -> None:
-    """Live one-turn ping."""
-    reply = (
-        _client(config_path)
-        .session(workdir=str(Path.cwd()))
-        .ask_sync("Reply with the word PONG", executor=executor_id, allow_fallback=False)
-    )
-    typer.echo(f"{reply.executor_id}: {reply.stop} {reply.text[:100]}")
+    """Live one-turn ping (ephemeral session; no history pollution)."""
+    client = _client(config_path)
+    sess = client.session(workdir=str(Path.cwd()))
+    try:
+        reply = sess.ask_sync(
+            "Reply with the word PONG", executor=executor_id, allow_fallback=False
+        )
+        typer.echo(f"{reply.executor_id}: {reply.stop} {reply.text[:100]}")
+    finally:
+        client.store.delete_session(sess.id, force=True, delete_usage=True)
 
 
 @executors_app.command("cooldown")
@@ -165,12 +184,28 @@ def executors_clear(
     config_path: Path | None = _CONFIG_OPT,
 ) -> None:
     store = _client(config_path).store
-    if all_cooldowns or executor_id is None:
+    if all_cooldowns:
         store.clear_cooldown(None)
         typer.echo("cleared all cooldowns")
+    elif executor_id is None:
+        typer.echo("refusing to clear all cooldowns without --all", err=True)
+        raise typer.Exit(code=1)
     else:
         store.clear_cooldown(executor_id)
         typer.echo(f"cooldown cleared: {executor_id}")
+
+
+@sessions_app.command("prune")
+def sessions_prune(
+    older_than_days: int = typer.Option(30, "--days", help="delete sessions older than N days"),
+    config_path: Path | None = _CONFIG_OPT,
+) -> None:
+    """Delete idle old sessions and their usage rows (never an active lease)."""
+    store = _client(config_path).store
+    cutoff = time.time() - older_than_days * 86400
+    sessions = store.prune_sessions(cutoff)
+    usage = store.prune_usage(cutoff)
+    typer.echo(f"pruned {sessions} sessions and {usage} usage rows older than {older_than_days}d")
 
 
 @app.command()
@@ -178,7 +213,8 @@ def doctor(config_path: Path | None = _CONFIG_OPT) -> None:
     """CLIs + versions vs docs/compat.md, key envs present, DB writable."""
     from .cli_doctor import run_doctor
 
-    run_doctor(_client(config_path), typer.echo)
+    if not run_doctor(_client(config_path), typer.echo):
+        raise typer.Exit(code=1)
 
 
 @app.command()
@@ -200,7 +236,7 @@ def explain(
         prompt,
         role,
         tier,
-        workdir,
+        workdir or Path.cwd(),
         json_output,
         typer.echo,
         skill,

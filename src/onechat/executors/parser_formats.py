@@ -8,6 +8,7 @@ no-op, never a crash (garbage lines are ignored, Plan 02 §5).
 from __future__ import annotations
 
 import json
+import math
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -15,7 +16,16 @@ from pydantic import BaseModel, Field
 from ..contracts import Event, Usage
 from ..redact import redact
 
-__all__ = ["Parsed", "_safe_json", "_safe_int", "_dict_or", "_tool_target", "_cc_usage", "redact"]
+__all__ = [
+    "Parsed",
+    "_safe_json",
+    "_safe_int",
+    "_safe_cost",
+    "_dict_or",
+    "_tool_target",
+    "_cc_usage",
+    "redact",
+]
 
 
 class Parsed(BaseModel):
@@ -45,13 +55,31 @@ def _safe_int(value: Any) -> int:
     if isinstance(value, bool) or value is None:
         return 0
     if isinstance(value, (int, float)):
-        return int(value)
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+        if not math.isfinite(number):
+            return 0
+        return max(int(number), 0)
     if isinstance(value, str):
         try:
-            return int(float(value))
-        except ValueError:
+            return max(int(float(value)), 0)
+        except (ValueError, OverflowError):
             return 0
     return 0
+
+
+def _safe_cost(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return number if math.isfinite(number) and number >= 0 else None
+    return None
 
 
 def _tool_target(tool_input: object) -> str:
@@ -77,5 +105,5 @@ def _cc_usage(data: dict) -> Usage:
     return Usage(
         input_tokens=input_tokens,
         output_tokens=_int("output_tokens"),
-        cost_usd=data.get("total_cost_usd"),
+        cost_usd=_safe_cost(data.get("total_cost_usd")),
     )
