@@ -206,8 +206,8 @@ class Router:
                 continue
             started_at = self._clock()
             try:
-                result, resumed = await self._attempt(
-                    session_id, spec, eff_need, prompt, failed, on_event, owner, run_id
+                result, resumed = await self._attempt_with_lease_guard(
+                    session_id, spec, eff_need, prompt, failed, on_event, owner, run_id, lost
                 )
             except BaseException:
                 self.quota.release(reservation)
@@ -261,6 +261,37 @@ class Router:
             session_id, idx, "user", prompt, executor_id="", stop="done", owner=owner
         )
         return idx + 1
+
+    async def _attempt_with_lease_guard(
+        self,
+        session_id: str,
+        spec: Any,
+        need: Need,
+        prompt: str,
+        failed: list[str],
+        on_event: OnEvent | None,
+        owner: str,
+        run_id: str | None,
+        lost: asyncio.Event,
+    ) -> tuple[TurnResult, bool]:
+        """H-03: stop an in-flight executor when another worker takes the session."""
+        attempt = asyncio.ensure_future(
+            self._attempt(session_id, spec, need, prompt, failed, on_event, owner, run_id)
+        )
+        lost_wait = asyncio.ensure_future(lost.wait())
+        try:
+            await asyncio.wait({attempt, lost_wait}, return_when=asyncio.FIRST_COMPLETED)
+            if lost.is_set():
+                raise SessionBusy(f"session {session_id} lease lost")
+            return attempt.result()
+        finally:
+            lost_wait.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await lost_wait
+            if not attempt.done():
+                attempt.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await attempt
 
     async def _attempt(
         self,

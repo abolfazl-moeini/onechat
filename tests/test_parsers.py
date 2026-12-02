@@ -515,3 +515,31 @@ def test_parsers_survive_non_numeric_token_counts() -> None:
     parsed = parse("claude_stream_json", lines)
     assert parsed.text == "ok"
     assert parsed.usage.input_tokens == 0
+
+
+@pytest.mark.parametrize("raw_sid", [12345, 0, 98765432109876543210])
+def test_agy_numeric_conversation_id_is_normalized(raw_sid: int) -> None:
+    """M-18: numeric conversation ids are legal JSON but Parsed.session_id is a str."""
+    lines = [
+        json.dumps(
+            {
+                "event": "result",
+                "result": {
+                    "conversation_id": raw_sid,
+                    "response": "done",
+                    "usage": {"input_tokens": 1, "output_tokens": 2},
+                },
+            }
+        )
+    ]
+    parsed = parse("agy_stream_json", lines)
+    assert parsed.session_id == str(raw_sid)
+    assert parsed.text == "done"
+    assert parsed.error is None
+
+
+def test_agy_missing_conversation_id_stays_none() -> None:
+    """M-18: an absent/blank id must stay None, not the string 'None'."""
+    for result in ({"response": "x"}, {"conversation_id": "", "response": "x"}):
+        parsed = parse("agy_stream_json", [json.dumps({"event": "result", "result": result})])
+        assert parsed.session_id is None

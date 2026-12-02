@@ -92,6 +92,21 @@ def test_usage_count_window(store) -> None:
     assert store.usage_count("e2", since_ts=0.0) == 1
 
 
+def test_reserved_usage_redacts_caller_run_id(tmp_path) -> None:
+    """H-10: an SDK-supplied run_id must not bypass the store redactor on reservation."""
+    secret = "opaque-run-secret-123"
+    s = Store(tmp_path / "reserved.db", secret_values=[secret])
+    try:
+        _session(s)
+        usage_id = s.reserve_usage(100.0, "e1", "s1", f"run-{secret}")
+        assert usage_id is not None
+        row = s.conn.execute("SELECT run_id FROM usage WHERE id=?", (usage_id,)).fetchone()
+        assert secret not in (row[0] or "")
+        assert "[REDACTED]" in (row[0] or "")
+    finally:
+        s.close()
+
+
 def test_migration_idempotent(tmp_path) -> None:
     s1 = Store(tmp_path / "asf.db")
     s1.close()

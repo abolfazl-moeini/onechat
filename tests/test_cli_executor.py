@@ -263,31 +263,36 @@ def test_effort_flags_match_binary_name_and_respect_template_override() -> None:
     assert 'model_reasoning_effort="medium"' not in argv
 
 
-def test_cli_fixture_classification_per_profile() -> None:
-    """Contract across the real error fixtures: never raises, always a TurnResult."""
-    import asyncio
+PACKAGED_PROFILE_DIR = Path(__file__).resolve().parent.parent / "src" / "onechat" / "profiles"
 
-    for profile_name, parser, _cases in (
-        ("claude", "claude_stream_json", ["new_turn"]),
-        ("opencode", "opencode_json", ["new_turn"]),
-        ("agy", "agy_stream_json", ["new_turn"]),
-        ("qwen", "qwen_stream_json", ["new_turn"]),
-    ):
-        profile = CliProfile(
-            name=profile_name,
-            binary=profile_name,
-            new=["x", "{prompt}"],
-            resume=["x", "{prompt}"],
-            auto=[],
-            prompt_via="argv",
-            parser=parser,
-            quota_patterns=[],
-            auth_patterns=["401", "auth", "login", "eligibility"],
-        )
-        runner = FakeProcessRunner.from_fixture(profile_name, "new_turn")
-        result = asyncio.run(executor(runner, spec(id=f"{profile_name}-x"), profile).run(_req()))
-        assert result.stop in (Stop.AUTH, Stop.QUOTA, Stop.ERROR)
-        assert result.duration_s >= 0
+
+@pytest.mark.parametrize(
+    "profile_name, expected",
+    [
+        ("claude", Stop.AUTH),  # "Failed to authenticate: OAuth session expired"
+        ("opencode", Stop.AUTH),  # "Access denied by security policy"
+        ("agy", Stop.AUTH),  # "Eligibility check failed ... /login"
+        ("qwen", Stop.AUTH),  # "No auth type is selected"
+        ("codex", Stop.ERROR),  # 403 country block is not an auth/quota marker
+    ],
+)
+def test_cli_fixture_classification_per_profile(profile_name: str, expected: Stop) -> None:
+    """M-44: each captured error stream must classify to its REAL stop, not 'any of three'."""
+    import yaml
+
+    raw = (PACKAGED_PROFILE_DIR / f"{profile_name}.yaml").read_text(encoding="utf-8")
+    profile = CliProfile(**yaml.safe_load(raw))
+    runner = FakeProcessRunner.from_fixture(profile_name, "new_turn")
+    result = asyncio.run(executor(runner, spec(id=f"{profile_name}-x"), profile).run(_req()))
+
+    assert result.stop is expected
+    assert result.error  # every captured failure carries an explanation
+
+
+def test_from_fixture_replays_captured_stderr() -> None:
+    """M-42: captured stderr must reach the classifier instead of being dropped."""
+    runner = FakeProcessRunner.from_fixture("agy", "new_turn")
+    assert "Eligibility check failed" in runner.stderr_tail
 
 
 def test_process_runner_inactivity_timeout_kills_silent_child(tmp_path: Path) -> None:
@@ -603,6 +608,55 @@ def test_cli_executor_isolates_on_event_exception() -> None:
     res = asyncio.run(executor(runner).run(_req(), on_event=boom))
     assert res.stop == Stop.DONE
     assert res.text == "hello"
+
+
+def test_build_argv_prompt_as_option_value_gets_no_separator() -> None:
+    """M-50: `--prompt {prompt}` takes the prompt as a VALUE — '--' would corrupt it."""
+    from onechat.executors.cli import build_argv
+
+    prof = CliProfile(
+        name="optprompt",
+        binary="optprompt",
+        new=["run", "--prompt", "{prompt}"],
+        resume=["run", "--prompt", "{prompt}", "--session", "{session_id}"],
+        auto=[],
+        prompt_via="argv",
+        parser="codex_jsonl",
+    )
+    argv, _ = build_argv(prof, spec(id="opt-x"), _req(prompt="--verbose do it"))
+    assert argv == ["run", "--prompt", "--verbose do it"]
+    assert "--" not in argv
+
+
+@pytest.mark.parametrize(
+    "template, expected",
+    [
+        (["run", "{prompt}"], True),  # subcommand then positional
+        (["-p", "{prompt}"], False),  # short option value
+        (["run", "--prompt", "{prompt}"], False),  # long option value
+        (["exec", "-m", "{model}", "{auto}", "{prompt}"], True),  # placeholder = value
+        (["run", "{auto}", "{prompt}"], True),  # {auto} may expand to nothing
+        (["run", "{prompt}", "--json"], True),  # options after the prompt
+    ],
+)
+def test_prompt_slot_positional_inference(template: list[str], expected: bool) -> None:
+    """M-50: positional-ness is a property of the template, not of the built argv."""
+    from onechat.executors.cli import _prompt_slot_is_positional
+
+    assert _prompt_slot_is_positional(template) is expected
+
+
+def test_packaged_profiles_never_read_benign_prose_as_auth() -> None:
+    """M-52: bare substring markers must not cost a healthy backend a 24h cooldown."""
+    import yaml
+
+    benign = "unknown author; see the login flow docs and authentication notes"
+    profile_dir = Path(__file__).resolve().parent.parent / "src" / "onechat" / "profiles"
+    for path in sorted(profile_dir.glob("*.yaml")):
+        profile = CliProfile(**yaml.safe_load(path.read_text(encoding="utf-8")))
+        runner = FakeProcessRunner(lines=[""], exit_code=1, stderr_tail=benign)
+        result = asyncio.run(executor(runner, spec(id=f"{profile.name}-x"), profile).run(_req()))
+        assert result.stop is Stop.ERROR, f"{profile.name}: {result.stop} from benign prose"
 
 
 def test_build_argv_large_non_flag_prompt_no_spurious_double_dash() -> None:

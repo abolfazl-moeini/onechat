@@ -72,7 +72,12 @@ class FakeProcessRunner:
         directory = FIXTURE_ROOT / profile
         lines = (directory / f"{case}.jsonl").read_text(encoding="utf-8").splitlines()
         meta = json.loads((directory / f"{case}.meta.json").read_text(encoding="utf-8"))
-        return cls(lines=lines, exit_code=int(meta.get("exit_code", 0)))
+        return cls(
+            lines=lines,
+            exit_code=int(meta.get("exit_code", 0)),
+            # M-42: captured stderr drives classification — replay it, never drop it.
+            stderr_tail="\n".join(meta.get("stderr_tail") or []),
+        )
 
 
 class FakeClock:

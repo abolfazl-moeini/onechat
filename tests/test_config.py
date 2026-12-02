@@ -268,6 +268,34 @@ def test_load_config_reads_turn_timeout_s_from_yaml(tmp_path) -> None:
     assert cfg.turn_timeout_s == 123
 
 
+@pytest.mark.parametrize(
+    "body, message",
+    [
+        ("turn_timeout_s: 12.9\n", "whole number"),
+        ("turn_timeout_s: .inf\n", "finite"),
+        ("turn_timeout_s: 0\n", ">= 1"),
+        ("turn_timeout_s: abc\n", "must be a number"),
+        ("inactivity_timeout_s: 3.5\n", "whole number"),
+        ("inactivity_timeout_s: -1\n", ">= 0"),
+    ],
+)
+def test_timeout_settings_reject_lossy_or_invalid_values(tmp_path, body, message) -> None:
+    """M-37: timeouts must not be silently truncated or accepted when nonsensical."""
+    user = tmp_path / "config.yaml"
+    user.write_text(body, encoding="utf-8")
+    with pytest.raises(ValueError, match=message):
+        load_config(user_path=user, home=tmp_path)
+
+
+def test_timeout_settings_accept_zero_inactivity_and_numeric_strings(tmp_path) -> None:
+    """M-37: 0 disables the inactivity watchdog; quoted integers are still numbers."""
+    user = tmp_path / "config.yaml"
+    user.write_text('inactivity_timeout_s: "0"\nturn_timeout_s: 600\n', encoding="utf-8")
+    cfg = load_config(user_path=user, home=tmp_path)
+    assert cfg.inactivity_timeout_s == 0
+    assert cfg.turn_timeout_s == 600
+
+
 def test_benchmark_config_defaults(tmp_path) -> None:
     """Benchmark config loads defaults when not configured."""
     cfg = load_config(home=tmp_path)
@@ -356,6 +384,29 @@ def test_tier_policy_rejects_inverted_bounds() -> None:
 def test_shipped_tier_defaults_match_programmatic_defaults(tmp_path) -> None:
     cfg = load_config(home=tmp_path)
     assert cfg.tier_policy.model_dump() == TierPolicy().model_dump()
+
+
+@pytest.mark.parametrize(
+    "section",
+    ["handoff", "cooldown", "benchmark", "roles", "tier_policy"],
+)
+def test_every_shipped_default_section_matches_programmatic_defaults(tmp_path, section) -> None:
+    """M-35: shipped defaults.yaml and code defaults must not route differently."""
+    from onechat.config import RouterConfig
+
+    shipped = getattr(load_config(home=tmp_path), section)
+    programmatic = getattr(RouterConfig(db_path=tmp_path / "x.db"), section)
+    if hasattr(shipped, "model_dump"):
+        assert shipped.model_dump() == programmatic.model_dump()
+    else:
+        assert shipped == programmatic
+
+
+def test_shipped_roles_target_real_executor_profiles(tmp_path) -> None:
+    """M-35: default role targets must name profiles that exist in the packaged registry."""
+    cfg = load_config(home=tmp_path)
+    for role, target in cfg.roles.items():
+        assert target in cfg.profiles, f"role {role} targets unknown profile {target}"
 
 
 def test_env_file_loader_does_not_leak_between_homes(tmp_path, monkeypatch) -> None:

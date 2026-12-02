@@ -29,7 +29,6 @@ _QUOTA_RE = re.compile(
     r"http\s*429|status[:\s]*429|\b429\b)\b",
     re.I,
 )
-_STDIN_SWITCH_CHARS = 32768
 _MAX_ARGV_PROMPT_BYTES = 128 * 1024
 _UNSAFE_TRUE = {"1", "true", "yes", "on"}
 _SAFE_ENV_KEYS = frozenset(
@@ -42,7 +41,6 @@ _SAFE_ENV_KEYS = frozenset(
         "TERM",
         "TMPDIR",
         "PWD",
-        "SSH_AUTH_SOCK",
         "XDG_CONFIG_HOME",
         "XDG_CACHE_HOME",
         "XDG_DATA_HOME",
@@ -117,6 +115,7 @@ def build_argv(
         "model_reasoning_effort" in a or "--effort" in a for a in (*template, *profile.auto)
     )
     argv: list[str] = []
+    positional_prompt = _prompt_slot_is_positional(template)
     for element in template:
         if element == "{auto}":
             argv.extend(profile.auto)
@@ -128,18 +127,31 @@ def build_argv(
         if element == "{prompt}":
             if via_stdin:
                 continue  # prompt rides stdin
-            if flag_like and profile.prompt_separator and _prompt_is_positional(argv):
+            if flag_like and profile.prompt_separator and positional_prompt:
                 argv.append("--")
         argv.append(_PLACEHOLDER_RE.sub(lambda m: values[m.group(1)], element))
     return argv, req.prompt if via_stdin else None
 
 
-def _prompt_is_positional(argv: list[str]) -> bool:
-    """True unless the previous element is a short value flag like -p/-m/-o."""
-    if not argv:
+def _prompt_slot_is_positional(template: list[str]) -> bool:
+    """M-50: decide from the TEMPLATE whether {prompt} is a positional argument.
+
+    Walking back past `{auto}` (it may expand to flags or to nothing): a literal
+    option such as `--prompt` or `-p` makes the prompt that option's VALUE, so
+    inserting `--` there would turn the prompt into flags. Placeholders expand to
+    values and a plain literal is a subcommand — both leave the prompt positional.
+    """
+    try:
+        index = template.index("{prompt}")
+    except ValueError:
         return True
-    prev = argv[-1]
-    return not (len(prev) == 2 and prev.startswith("-") and not prev.startswith("--"))
+    for element in reversed(template[:index]):
+        if element == "{auto}":
+            continue
+        if _PLACEHOLDER_RE.fullmatch(element):
+            return True
+        return not element.startswith("-")
+    return True
 
 
 def _elapsed(start: float) -> float:

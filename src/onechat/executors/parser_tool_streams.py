@@ -117,7 +117,9 @@ class AgyFamily:
             return []
         before = len(self.events)
         result = _dict_or(data.get("result"))
-        self.session_id = result.get("conversation_id") or None
+        # Numeric conversation ids are legal on the wire; Parsed.session_id is a str (M-18).
+        raw_sid = result.get("conversation_id")
+        self.session_id = None if raw_sid is None or raw_sid == "" else str(raw_sid)
         self.text = str(result.get("response") or "")
         if self.text:
             self.events.append(Event(kind="text", text=self.text))

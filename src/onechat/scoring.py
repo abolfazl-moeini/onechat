@@ -115,21 +115,28 @@ class CandidateScore(BaseModel):
 
 
 def canonicalize_skill(skill: str, extra_aliases: dict[str, str] | None = None) -> str:
-    """Normalize a skill token to its canonical form, following alias chains safely."""
+    """Normalize a skill token to its canonical form, following alias chains safely.
+
+    M-32: a malformed alias cycle must not canonicalize differently depending on where
+    the chain started. Pick the lexicographically smallest member of the cycle so every
+    entry point (and therefore every only_skills/exclude_skills comparison) agrees.
+    """
     current = skill.strip().lower()
     aliases = (
         {k.strip().lower(): v.strip().lower() for k, v in extra_aliases.items()}
         if extra_aliases
         else {}
     )
-    seen: set[str] = set()
-    while current not in seen:
-        seen.add(current)
+    order: list[str] = []
+    index: dict[str, int] = {}
+    while current not in index:
+        index[current] = len(order)
+        order.append(current)
         target = aliases.get(current) or CANONICAL_ALIASES.get(current)
         if target is None or target == current:
-            break
+            return current
         current = target
-    return current
+    return min(order[index[current] :])
 
 
 def _canon_score_map(
@@ -230,18 +237,14 @@ def _scan_keywords(prompt: str, c: SkillRoutingConfig, found: set[str]) -> None:
 
 
 def _scan_workdir(workdir: Path, cfg: SkillRoutingConfig, found: set[str]) -> None:
-    """Scan workdir/app then workdir markers without touching monitor/."""
+    """Scan direct workdir/app + workdir markers (never monitor/) and merge evidence."""
     markers = {**DEFAULT_MARKERS, **cfg.marker_skills}
     for root in (workdir / "app", workdir):
         if not root.is_dir():
             continue
-        matched = False
         for marker, sk in markers.items():
             if (root / marker).exists():
                 found.add(canonicalize_skill(sk, cfg.aliases))
-                matched = True
-        if matched:
-            return
 
 
 def _eval_skills(

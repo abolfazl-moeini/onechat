@@ -81,7 +81,11 @@ class ExecutorSpec(BaseModel):
         if v is None:
             raise ValueError("only_skills/exclude_skills must not be null")
         if isinstance(v, (list, tuple, set, frozenset)):
-            return frozenset(str(x).strip().lower() for x in v if str(x).strip())
+            items = [str(x).strip().lower() for x in v if str(x).strip()]
+            if v and not items:
+                # H-09: a non-empty gate that normalizes to nothing would fail open.
+                raise ValueError("only_skills/exclude_skills must not be blank")
+            return frozenset(items)
         if isinstance(v, str):
             items = [item.strip().lower() for item in v.split(",") if item.strip()]
             if not items:

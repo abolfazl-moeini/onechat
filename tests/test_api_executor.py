@@ -235,6 +235,46 @@ def test_async_stream_error_maps_to_error_value() -> None:
     assert "stream exploded" in (result.error or "")
 
 
+def test_mid_stream_error_preserves_partial_text_and_usage() -> None:
+    """M-14: a provider failure after tokens must not discard what the user already saw."""
+    rate_limit = openai.RateLimitError(
+        "rate limited",
+        response=SimpleNamespace(
+            headers={"retry-after": "30"}, request=SimpleNamespace(headers={}), status_code=429
+        ),
+        body=None,
+    )
+
+    class PartialThenFail:
+        def __init__(self) -> None:
+            self._chunks = [
+                FakeChunk("partial answer"),
+                FakeChunk(usage=SimpleNamespace(prompt_tokens=7, completion_tokens=3)),
+            ]
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if self._chunks:
+                return self._chunks.pop(0)
+            raise rate_limit
+
+    async def failing_create(**kw):
+        return PartialThenFail()
+
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=failing_create))
+    )
+    exe = ApiExecutor(spec(), client_factory=lambda s: client)
+    result = asyncio.run(exe.run(req()))
+
+    assert result.stop == Stop.QUOTA
+    assert result.text == "partial answer"
+    assert result.usage.input_tokens == 7 and result.usage.output_tokens == 3
+    assert result.retry_after_s == 30
+
+
 # ---- T08: loop-safe client cache, wall timeout, headers, pricing, stream_options -------
 
 

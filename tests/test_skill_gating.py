@@ -152,6 +152,39 @@ def test_eligible_specs_keeps_pinned_executor_with_mismatched_skills(tmp_path: P
     assert [s.id for s in eligible] == ["nemotron-ultra", "codex-main"]
 
 
+def test_eligible_specs_matches_strict_role_and_model_routing(tmp_path: Path) -> None:
+    """M-26: retry_at hints must not advertise executors runtime routing forbids."""
+    a = _spec("a", model="model-a")
+    b = _spec("b", model="model-b")
+    prof = CliProfile(
+        name="opencode",
+        binary="opencode",
+        new=["{prompt}"],
+        resume=["{prompt}"],
+        parser="plain",
+    )
+    rcfg = RouterConfig(
+        db_path=tmp_path / "r.db",
+        executors=[a, b],
+        profiles={"opencode": prof},
+        roles={"builder": "a"},
+    )
+
+    by_role = eligible_specs(
+        Need(capability=Capability.CODE, role="builder", allow_fallback=False),
+        rcfg.executors,
+        rcfg,
+    )
+    assert [s.id for s in by_role] == ["a"]
+
+    by_model = eligible_specs(
+        Need(capability=Capability.CODE, model="model-b", allow_fallback=False),
+        rcfg.executors,
+        rcfg,
+    )
+    assert [s.id for s in by_model] == ["b"]
+
+
 def test_select_candidates_returns_effective_need_with_auto_detected_skills(
     tmp_path: Path,
 ) -> None:

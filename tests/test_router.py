@@ -260,6 +260,32 @@ def test_turn_rejects_unknown_tier_string() -> None:
         asyncio.run(router.turn("s1", "hi", _need(tier="ultra")))
 
 
+def test_lease_loss_cancels_inflight_executor() -> None:
+    """H-03: a stale worker must stop the running agent, not just fenced writes."""
+
+    class SlowCancel(FakeExecutor):
+        def __init__(self, spec: ExecutorSpec) -> None:
+            super().__init__(spec, [])
+            self.cancelled = False
+
+        async def run(self, req: TurnRequest, on_event: Any = None) -> TurnResult:
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                self.cancelled = True
+                raise
+            return _ok()
+
+    slow = SlowCancel(cli_spec("slow"))
+    router, store, _ = make_router({"slow": slow}, lease_renew_s=0.01)
+    setup_session(store)
+    store.renew_lease = lambda *a, **k: False  # type: ignore[method-assign]
+
+    with pytest.raises(SessionBusy, match="lease lost"):
+        asyncio.run(router.turn("s1", "hi", _need(capability=Capability.CODE)))
+    assert slow.cancelled
+
+
 def test_lease_renewed_during_turn() -> None:
     """Plan 03 §5.1: the DB lease is renewed while a long turn runs."""
 
@@ -668,6 +694,7 @@ def test_router_uses_promoted_executor_and_falls_back_when_circuited_out(tmp_pat
     )
     router.config.roles = {"builder": "workbuddy", "code": "workbuddy"}
     router.config.benchmark.promote_roles = ["builder", "code"]
+    router.config.benchmark.enabled = True  # M-35: the watchdog is opt-in (defaults.yaml)
     store.create_session("s1", title="s1", workdir=str(tmp_path))
 
     # Turn 1: No overrides -> static config role (workbuddy)
@@ -872,6 +899,7 @@ def test_promoted_executor_in_runtime_cooldown_keeps_static_role(tmp_path: Path)
     )
     router.config.roles = {"builder": "workbuddy"}
     router.config.benchmark.promote_roles = ["builder"]
+    router.config.benchmark.enabled = True  # M-35: prove cooldown blocks promotion
 
     store.set_executor_override(
         "opencode-gemini-flash", "healthy", enabled_override=1, priority_override=0, latency_s=1.0

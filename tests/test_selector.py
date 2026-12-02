@@ -110,6 +110,25 @@ def test_auto_by_task_kind() -> None:
     assert resolve_tier(Need(task_kind="spec"), "p", policy) == Tier.HIGH
 
 
+@pytest.mark.parametrize("raw", ["review", "Review", " REVIEW ", "Review\n"])
+def test_task_kind_is_normalized_before_matching(raw: str) -> None:
+    """M-38: 'Review' must resolve like 'review', not fall through to LOW."""
+    assert resolve_tier(Need(task_kind=raw), "p", TierPolicy()) == Tier.HIGH
+
+
+def test_blank_task_kind_becomes_none() -> None:
+    """M-38: whitespace-only kinds are not a lookup key (they must not match '')."""
+    assert Need(task_kind="   ").task_kind is None
+    assert resolve_tier(Need(task_kind="   "), "hi there", POLICY) == Tier.LOW
+
+
+def test_by_task_kind_config_keys_are_normalized() -> None:
+    """M-38: YAML keys with different casing still match the normalized task kind."""
+    policy = TierPolicy(by_task_kind={"Review": Tier.MAX, " CODE ": Tier.MEDIUM})
+    assert resolve_tier(Need(task_kind="review"), "p", policy) == Tier.MAX
+    assert resolve_tier(Need(task_kind="code"), "p", policy) == Tier.MEDIUM
+
+
 def test_auto_keywords_high() -> None:
     assert resolve_tier(Need(), "fix the race condition in the scheduler", POLICY) == Tier.HIGH
 
@@ -214,6 +233,11 @@ def test_need_rejects_invalid_skill_collections() -> None:
         Need(skills={"js": True})
     with pytest.raises(ValueError, match="skills"):
         Need(skills=None)
+    # H-09: blank-only evidence must not silently normalize to "no skills".
+    with pytest.raises(ValueError, match="skills"):
+        Need(skills=["", "   "])
+    with pytest.raises(ValueError, match="skills"):
+        Need(skills=" , ")
 
 
 def test_promoted_tier4_beats_tier3_on_tier3_turn() -> None:

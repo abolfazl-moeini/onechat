@@ -104,6 +104,11 @@ def test_skill_gates_are_normalized_and_invalid_types_fail_loudly() -> None:
         ExecutorSpec(**cli_spec(only_skills=None))
     with pytest.raises(ValidationError, match="only_skills"):
         ExecutorSpec(**cli_spec(only_skills="   "))
+    # H-09: a non-empty list of blanks must not silently become an unrestricted gate.
+    with pytest.raises(ValidationError, match="only_skills"):
+        ExecutorSpec(**cli_spec(only_skills=["", "  "]))
+    with pytest.raises(ValidationError, match="exclude_skills"):
+        ExecutorSpec(**cli_spec(exclude_skills=[" "]))
 
 
 def test_unknown_executor_fields_are_rejected() -> None:

@@ -89,52 +89,57 @@ def git_state(workdir: Path, max_chars: int = MAX_CHARS) -> str:
 async def async_git_state(workdir: Path, max_chars: int = MAX_CHARS) -> str:
     """Async variant (T11): staged + unstaged diff stat via create_subprocess_exec —
     the event loop never blocks on git. '' immediately when not a git repo."""
-    try:
-        status = await asyncio.create_subprocess_exec(
-            *_git_cmd("status", "--short"),
-            cwd=str(workdir),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=_git_env(),
-        )
-        out, _ = await _communicate_or_kill(status, timeout=10)
-    except (TimeoutError, OSError, subprocess.SubprocessError):
-        return ""
-    if status.returncode != 0:
+    rc, out = await _git_capture(_git_cmd("status", "--short"), workdir)
+    if rc != 0:
         return ""
     parts = [out.decode("utf-8", errors="replace").strip()]
     for diff_args in (
         ["diff", "--cached", "--no-ext-diff", "--stat"],
         ["diff", "--no-ext-diff", "--stat"],
     ):
-        text = await _git_out(_git_cmd(*diff_args), workdir)
+        diff_rc, diff_out = await _git_capture(_git_cmd(*diff_args), workdir)
+        text = diff_out.decode("utf-8", errors="replace").strip() if diff_rc == 0 else ""
         if text:
             parts.append(text)
     return "\n".join(p for p in parts if p)[:max_chars]
 
 
-async def _git_out(args: list[str], workdir: Path) -> str:
+async def _git_capture(args: list[str], workdir: Path, timeout: int = 10) -> tuple[int, bytes]:
+    """Run Git with a bounded stdout buffer (M-07); truncated output counts as success."""
     try:
         proc = await asyncio.create_subprocess_exec(
             *args,
             cwd=str(workdir),
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
             env=_git_env(),
         )
-        out, _ = await _communicate_or_kill(proc, timeout=10)
-    except (TimeoutError, OSError, subprocess.SubprocessError):
-        return ""
-    return out.decode("utf-8", errors="replace").strip() if proc.returncode == 0 else ""
-
-
-async def _communicate_or_kill(
-    proc: asyncio.subprocess.Process, timeout: int
-) -> tuple[bytes, bytes]:
-    try:
-        return await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except TimeoutError:
-        with contextlib.suppress(ProcessLookupError):
+    except (OSError, subprocess.SubprocessError):
+        return 1, b""
+    if proc.stdout is None:  # defensive: PIPE was requested, so this never happens
+        with contextlib.suppress(Exception):
             proc.kill()
-        await proc.wait()
-        raise
+        return 1, b""
+    try:
+        async with asyncio.timeout(timeout):  # one global bound, not per read
+            chunks: list[bytes] = []
+            budget = MAX_GIT_OUTPUT_BYTES
+            while budget > 0:
+                chunk = await proc.stdout.read(min(budget, 65536))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                budget -= len(chunk)
+            overrun = False
+            if budget <= 0:  # budget exhausted: is there more? (a short read is not overrun)
+                overrun = bool(await proc.stdout.read(1))
+                if overrun:  # a huge repository must not exhaust memory: keep the prefix
+                    proc.kill()
+            await proc.wait()
+        return (0 if overrun else int(proc.returncode or 0)), b"".join(chunks)
+    except (TimeoutError, OSError, subprocess.SubprocessError):
+        with contextlib.suppress(ProcessLookupError, OSError):
+            proc.kill()
+        with contextlib.suppress(Exception):
+            await proc.wait()
+        return 1, b""

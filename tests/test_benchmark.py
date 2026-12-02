@@ -299,3 +299,30 @@ def test_benchmark_accepts_matching_proxy_target() -> None:
         api_key_env="K",
     )
     assert _target_is_proxy_backed(target, cfg, {"api-main": spec}) is None
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "http://127.0.0.1:87890/v1beta",  # different port, plain-string prefix trap
+        "http://127.0.0.1:8789.evil/v1beta",  # host suffix trap
+        "https://127.0.0.1:8789/v1beta",  # different scheme
+        "http://127.0.0.1:8789/proxyevil",  # path prefix without a boundary
+    ],
+)
+def test_benchmark_rejects_lookalike_endpoints(base_url: str) -> None:
+    """H-25: a probe target must be the SAME origin/path, not just a string prefix."""
+    cfg = BenchmarkConfig(endpoint="http://127.0.0.1:8789/proxy")
+    target = BenchmarkTarget(executor_id="api-main", model="gemini-3")
+    spec = ExecutorSpec(
+        id="api-main",
+        kind="api",
+        model="gemini-3",
+        tier=Tier.MEDIUM,
+        capabilities=frozenset({Capability.CHAT}),
+        cost=CostClass.FREE,
+        family="google",
+        base_url=base_url,
+        api_key_env="K",
+    )
+    assert _target_is_proxy_backed(target, cfg, {"api-main": spec}) is not None

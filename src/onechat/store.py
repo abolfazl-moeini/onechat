@@ -350,7 +350,7 @@ class Store:
                 cur = self._conn.execute(
                     "INSERT INTO usage(ts, executor_id, session_id, run_id, input_tokens, "
                     "output_tokens, cost_usd, stop) VALUES(?,?,?,?,0,0,0,'reserved')",
-                    (ts, executor_id, session_id, run_id),
+                    (ts, executor_id, session_id, self._redact(run_id) if run_id else None),
                 )
                 self._conn.commit()
                 return int(cur.lastrowid)

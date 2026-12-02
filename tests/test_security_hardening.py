@@ -262,11 +262,14 @@ def test_unsafe_profile_flags_require_opt_in(monkeypatch) -> None:
 def test_child_env_minimal_by_default_and_opt_in(monkeypatch) -> None:
     monkeypatch.setenv("UNRELATED_SECRET", "top-secret-value")
     monkeypatch.setenv("PATH", "/usr/bin")
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/agent.sock")
     spec = _cli_spec(env={"CODEX_HOME": "/tmp/acc"})
     env = _child_env(spec)
     assert env["PATH"] == "/usr/bin"
     assert env["CODEX_HOME"] == "/tmp/acc"
     assert "UNRELATED_SECRET" not in env
+    assert "SSH_AUTH_SOCK" not in env  # H-23: the agent is a credential channel
 
     inherited = spec.model_copy(update={"inherit_env": True})
     assert _child_env(inherited)["UNRELATED_SECRET"] == "top-secret-value"
+    assert _child_env(inherited)["SSH_AUTH_SOCK"] == "/tmp/agent.sock"

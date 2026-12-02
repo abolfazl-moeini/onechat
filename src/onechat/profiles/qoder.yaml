@@ -7,6 +7,6 @@ auto:   []
 prompt_via: argv
 parser: claude_stream_json
 quota_patterns: ["quota", "no longer available", "limit reach", "limit reached"]
-auth_patterns:  ["login", "unauthorized"]
+auth_patterns:  ["login required", "please login", "not logged in", "unauthorized", "401 unauthorized"]
 unavailable_patterns: ["connection refused", "not running", "cannot connect", "no output", "remote debugging", "cdp"]
 share_cooldown: true

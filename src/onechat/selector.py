@@ -45,12 +45,28 @@ class Need(BaseModel):
     @classmethod
     def _coerce_skills(cls, v: object) -> tuple[str, ...]:
         if isinstance(v, (list, tuple, set, frozenset)):
-            return tuple(str(x).strip().lower() for x in v if str(x).strip())
+            items = tuple(str(x).strip().lower() for x in v if str(x).strip())
+            if v and not items:
+                # H-09: don't let a malformed skill collection silently disable gates.
+                raise ValueError("skills must not be blank")
+            return items
         if isinstance(v, str):
-            return tuple(str(x).strip().lower() for x in v.split(",") if str(x).strip())
+            items = tuple(str(x).strip().lower() for x in v.split(",") if str(x).strip())
+            if not items:
+                raise ValueError("skills must not be blank")
+            return items
         if v is None:
             raise ValueError("skills must not be null")
         raise ValueError("skills must be a list or comma-separated string")
+
+    @field_validator("task_kind", mode="before")
+    @classmethod
+    def _normalize_task_kind(cls, v: object) -> str | None:
+        """M-38: task kinds are matched against config keys — normalize at the boundary."""
+        if v is None:
+            return None
+        text = str(v).strip().lower()
+        return text or None
 
 
 __all__ = [

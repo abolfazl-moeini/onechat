@@ -10,6 +10,7 @@ import urllib.request
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field
 
@@ -150,6 +151,34 @@ def _invalid_target(target: BenchmarkTarget, detail: str) -> BenchmarkResult:
     )
 
 
+def _endpoint_matches(base_url: str, endpoint: str) -> bool:
+    """True only for the same origin and an endpoint path-prefix boundary.
+
+    A plain string prefix treats `http://127.0.0.1:8789` as matching another port
+    (`...:87890`) or host (`...:8789.evil`) — H-25 then reports health for a backend
+    that was never probed.
+    """
+    try:
+        base = urlsplit(base_url)
+        probe = urlsplit(endpoint)
+        base_port = base.port
+        probe_port = probe.port
+    except ValueError:
+        return False
+    defaults = {"http": 80, "https": 443}
+    if probe.scheme not in defaults or base.scheme != probe.scheme:
+        return False
+    if not base.hostname or base.hostname != probe.hostname:
+        return False
+    if (base_port or defaults[base.scheme]) != (probe_port or defaults[probe.scheme]):
+        return False
+    base_path = base.path.rstrip("/")
+    probe_path = probe.path.rstrip("/")
+    if not probe_path:
+        return True
+    return base_path == probe_path or base_path.startswith(probe_path + "/")
+
+
 def _target_is_proxy_backed(
     target: BenchmarkTarget, config: BenchmarkConfig, specs: dict[str, Any] | None
 ) -> str | None:
@@ -163,8 +192,7 @@ def _target_is_proxy_backed(
         return "benchmark target must be an API/proxy-backed executor"
     if spec.model.removesuffix(":free") != target.model.removesuffix(":free"):
         return "target model does not match executor model"
-    endpoint = config.endpoint.rstrip("/")
-    if not spec.base_url or not spec.base_url.rstrip("/").startswith(endpoint):
+    if not spec.base_url or not _endpoint_matches(spec.base_url, config.endpoint):
         return "executor base_url does not match benchmark endpoint"
     return None
 

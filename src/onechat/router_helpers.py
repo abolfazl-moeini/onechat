@@ -12,9 +12,9 @@ from pathlib import Path
 from typing import Any
 
 from .config import RouterConfig
-from .contracts import Capability, TurnRequest
+from .contracts import Capability, Tier, TurnRequest
 from .handoff import api_messages, delta_brief, handoff_brief
-from .scoring import detect_skills, skill_allowed
+from .scoring import detect_skills
 from .selector import Need, order_candidates
 
 logger = logging.getLogger("onechat.router")
@@ -45,31 +45,21 @@ def eligible_specs(
     config: RouterConfig,
     tier: Any | None = None,
 ) -> list[Any]:
-    """Capability/family/cost/tier-filtered specs (ignores availability) — retry_at hints."""
-    model = need.model.removesuffix(":free").lower() if need.model else None
-
-    def model_ok(s: Any) -> bool:
-        if model is None or need.allow_fallback:
-            return True
-        keys = [str(s.model).lower(), str(s.model).removesuffix(":free").lower()]
-        if s.model_key:
-            keys.append(str(s.model_key).removesuffix(":free").lower())
-        return any(model in key for key in keys)
-
-    return [
-        s
-        for s in specs
-        if s.enabled
-        and need.capability in s.capabilities
-        and (need.avoid_family is None or s.family != need.avoid_family)
-        and s.id not in need.exclude
-        and (s.cost.value != "paid" or config.tier_policy.allow_paid)
-        and (tier is None or need.executor_id is not None or s.tier >= tier)
-        and model_ok(s)
-        and (
-            s.id == need.executor_id or skill_allowed(s, need.skills, config.skill_routing.aliases)
-        )
-    ]
+    """Routing-eligible specs for retry_at hints — the same filters as selection,
+    but with availability ignored. Reusing order_candidates prevents hint drift
+    (M-26: role/model/skill/tier constraints must match runtime routing)."""
+    ordered = order_candidates(
+        need,
+        tier if tier is not None else Tier.LOW,
+        specs,
+        lambda _spec: True,
+        config.tier_policy,
+        roles=config.roles,
+        skill_cfg=config.skill_routing,
+        model_scores=config.model_scores,
+    )
+    eligible_ids = {s.id for s in ordered}
+    return [s for s in specs if s.id in eligible_ids]
 
 
 def bootstrap_prompt(prompt: str, workdir: Path) -> str:

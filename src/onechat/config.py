@@ -7,6 +7,7 @@ scalar keys: user wins; executors merge by id.
 
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 from typing import Literal
@@ -19,6 +20,13 @@ from .scoring import SkillRoutingConfig
 
 _PACKAGE_DIR = Path(__file__).resolve().parent
 _ENV_FILE_OWNED: dict[str, str] = {}
+
+# M-35: one in-code source of truth, mirrored by defaults.yaml (parity is tested).
+DEFAULT_ROLES: dict[str, str] = {
+    "builder": "codex",
+    "reviewer": "claude",
+    "auditor": "codex",
+}
 
 
 class CliProfile(BaseModel):
@@ -98,6 +106,21 @@ class TierPolicy(BaseModel):
             return [str(item).strip().lower() for item in v if str(item).strip()]
         raise ValueError("high_keywords/max_keywords must be a list or comma-separated string")
 
+    @field_validator("by_task_kind", mode="before")
+    @classmethod
+    def _normalize_task_kind_keys(cls, v: object) -> dict[str, Tier]:
+        """M-38: task kinds arrive lower-cased from Need; keep config keys in the same form."""
+        if v is None:
+            return {}
+        if not isinstance(v, dict):
+            raise ValueError("by_task_kind must be a mapping of task kind to tier")
+        normalized: dict[str, Tier] = {}
+        for key, value in v.items():
+            text = str(key).strip().lower()
+            if text:
+                normalized[text] = Tier(value) if not isinstance(value, Tier) else value
+        return normalized
+
     @model_validator(mode="after")
     def _validate_tier_bounds(self) -> TierPolicy:
         if self.min_tier > self.max_tier:
@@ -132,7 +155,7 @@ class BenchmarkTarget(BaseModel):
 class BenchmarkConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
-    enabled: bool = True
+    enabled: bool = False  # M-35: shipped defaults.yaml disables the watchdog
     endpoint: str = "http://127.0.0.1:8789"
     interval_s: int = Field(default=1800, ge=1)
     max_latency_s: float = Field(default=15.0, gt=0)
@@ -154,13 +177,7 @@ class RouterConfig(BaseModel):
     benchmark: BenchmarkConfig = Field(default_factory=BenchmarkConfig)
     skill_routing: SkillRoutingConfig = Field(default_factory=SkillRoutingConfig)
     model_scores: dict[str, dict[str, float]] = Field(default_factory=dict)
-    roles: dict[str, str] = Field(
-        default_factory=lambda: {
-            "builder": "codex",
-            "reviewer": "agy",
-            "auditor": "workbuddy",
-        }
-    )
+    roles: dict[str, str] = Field(default_factory=lambda: dict(DEFAULT_ROLES))
     turn_timeout_s: int = Field(default=600, ge=1)
     inactivity_timeout_s: int = Field(default=180, ge=0)
 
@@ -256,6 +273,24 @@ def _expand_tilde(value: str, home: Path) -> str:
     if value.startswith("~/"):
         return str(home) + value[1:]
     return value
+
+
+def _int_setting(data: dict, key: str, default: int, minimum: int) -> int:
+    """M-37: timeouts are whole seconds — reject fractional/nonfinite/out-of-range typos."""
+    raw = data.get(key, default)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+        raise ValueError(f"{key} must be a number, got {type(raw).__name__}")
+    try:
+        number = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{key} must be a number, got {raw!r}") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"{key} must be finite, got {raw!r}")
+    if number != int(number):
+        raise ValueError(f"{key} must be a whole number of seconds, got {raw!r}")
+    if int(number) < minimum:
+        raise ValueError(f"{key} must be >= {minimum}, got {raw!r}")
+    return int(number)
 
 
 def _expand_env(spec: ExecutorSpec, home: Path) -> ExecutorSpec:
@@ -376,10 +411,7 @@ def load_config(
         benchmark=BenchmarkConfig(**_section(data, "benchmark", user_source)),
         skill_routing=SkillRoutingConfig(**_section(data, "skill_routing", user_source)),
         model_scores=dict(_section(data, "model_scores", user_source)),
-        roles=dict(
-            _section(data, "roles", user_source)
-            or {"builder": "codex", "reviewer": "agy", "auditor": "workbuddy"}
-        ),
-        turn_timeout_s=int(data.get("turn_timeout_s", 600)),
-        inactivity_timeout_s=int(data.get("inactivity_timeout_s", 180)),
+        roles=dict(_section(data, "roles", user_source) or DEFAULT_ROLES),
+        turn_timeout_s=_int_setting(data, "turn_timeout_s", 600, 1),
+        inactivity_timeout_s=_int_setting(data, "inactivity_timeout_s", 180, 0),
     )

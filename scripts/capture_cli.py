@@ -18,7 +18,9 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
+from collections.abc import Iterable
 from pathlib import Path
 
 from onechat.redact import make_redactor, redact
@@ -28,33 +30,38 @@ EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
 STDERR_TAIL_LINES = 40
 SAFE_COMPONENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
-PLAN_FILES_ADDENDUM = (
-    "tests/test_capture_cli.py: Plan 01 Step 3 requires a smoke test for this script "
-    "(plan Files list did not name it; authorized per 00_MASTER §6 rule 3)."
-)
 
-
-def sanitize(text: str, home: str, redactor=redact) -> str:
-    """Replace secrets, home paths and emails. Applied to everything we persist."""
+def sanitize(text: str, home: str, redactor=redact, extra_roots: Iterable[str] = ()) -> str:
+    """Replace secrets, known roots, home paths and emails. Applied to everything we persist."""
     text = redactor(text)
-    text = text.replace(home, "$HOME")
+    roots = [(home, "$HOME"), *((root, "$ROOT") for root in extra_roots if len(root) > 1)]
+    for root, placeholder in sorted(roots, key=lambda item: len(item[0]), reverse=True):
+        if root:
+            text = text.replace(root, placeholder)
     text = SECRET_RE.sub("[REDACTED]", text)
     text = EMAIL_RE.sub("[REDACTED_EMAIL]", text)
     return text
 
 
-def sanitize_obj(obj: object, home: str, redactor=redact) -> object:
+def sanitize_obj(
+    obj: object, home: str, redactor=redact, extra_roots: Iterable[str] = ()
+) -> object:
     """Recursively sanitize strings inside parsed JSON structures."""
     if isinstance(obj, str):
-        return sanitize(obj, home, redactor)
+        return sanitize(obj, home, redactor, extra_roots)
     if isinstance(obj, list):
-        return [sanitize_obj(item, home, redactor) for item in obj]
+        return [sanitize_obj(item, home, redactor, extra_roots) for item in obj]
     if isinstance(obj, dict):
-        return {key: sanitize_obj(value, home, redactor) for key, value in obj.items()}
+        return {
+            sanitize(str(key), home, redactor, extra_roots): sanitize_obj(
+                value, home, redactor, extra_roots
+            )
+            for key, value in obj.items()
+        }
     return obj
 
 
-def sanitize_stream(raw: str, home: str, redactor=redact) -> str:
+def sanitize_stream(raw: str, home: str, redactor=redact, extra_roots: Iterable[str] = ()) -> str:
     """Sanitize a JSONL stream line by line; keep non-JSON lines as sanitized text."""
     out: list[str] = []
     for line in raw.splitlines():
@@ -63,12 +70,21 @@ def sanitize_stream(raw: str, home: str, redactor=redact) -> str:
             try:
                 parsed = json.loads(stripped)
             except json.JSONDecodeError:
-                out.append(sanitize(line, home, redactor))
+                out.append(sanitize(line, home, redactor, extra_roots))
                 continue
-            out.append(json.dumps(sanitize_obj(parsed, home, redactor), ensure_ascii=False))
+            out.append(
+                json.dumps(sanitize_obj(parsed, home, redactor, extra_roots), ensure_ascii=False)
+            )
         else:
-            out.append(sanitize(line, home, redactor))
+            out.append(sanitize(line, home, redactor, extra_roots))
     return "\n".join(out) + ("\n" if raw.endswith("\n") or out else "")
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    """M-48: write-then-rename so an interrupted capture never leaves a half fixture."""
+    tmp = path.with_name(f".{path.name}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def run_case(
@@ -101,26 +117,31 @@ def write_fixtures(
     duration_s: float,
     home: str,
     extra_env: dict[str, str] | None = None,
+    extra_roots: Iterable[str] = (),
 ) -> dict[str, object]:
     profile = _safe_component(profile, "profile")
     case = _safe_component(case, "case")
     redactor = make_redactor([], extra_values=(extra_env or {}).values())
-    target = out_dir / profile
+    roots = tuple(dict.fromkeys((tempfile.gettempdir(), *extra_roots)))
+    root = out_dir.resolve()
+    target = (out_dir / profile).resolve()
+    if target != root and root not in target.parents:
+        raise ValueError(f"profile fixture path escapes the output root: {profile!r}")
     target.mkdir(parents=True, exist_ok=True)
-    (target / f"{case}.jsonl").write_text(
-        sanitize_stream(result.stdout, home, redactor), encoding="utf-8"
-    )
+    _atomic_write(target / f"{case}.jsonl", sanitize_stream(result.stdout, home, redactor, roots))
     meta = {
-        "argv": [sanitize(arg, home, redactor) for arg in cmd],
+        "argv": [sanitize(arg, home, redactor, roots) for arg in cmd],
         "exit_code": result.returncode,
         "duration_s": round(duration_s, 3),
-        "stderr_tail": sanitize(result.stderr[-4000:], home, redactor).splitlines()[
+        "stderr_tail": sanitize(result.stderr[-4000:], home, redactor, roots).splitlines()[
             -STDERR_TAIL_LINES:
         ],
+        # M-48: only the NAMES of env vars are persisted, never their values.
         "env_keys": sorted((extra_env or {}).keys()),
     }
-    (target / f"{case}.meta.json").write_text(
-        json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    _atomic_write(
+        target / f"{case}.meta.json",
+        json.dumps(meta, indent=2, ensure_ascii=False) + "\n",
     )
     return meta
 
@@ -156,13 +177,26 @@ def main(argv: list[str] | None = None) -> int:
         result = run_case(args.cmd, args.cwd, extra_env)
     except subprocess.TimeoutExpired:
         print(
-            sanitize(f"TIMEOUT after 600s: {' '.join(args.cmd)}", home, redactor),
+            sanitize(
+                f"TIMEOUT after 600s: {' '.join(args.cmd)}",
+                home,
+                redactor,
+                extra_roots=(str(args.cwd),),
+            ),
             file=sys.stderr,
         )
         return 124
     duration = time.monotonic() - start
     meta = write_fixtures(
-        args.out, args.profile, args.case, args.cmd, result, duration, home, extra_env
+        args.out,
+        args.profile,
+        args.case,
+        args.cmd,
+        result,
+        duration,
+        home,
+        extra_env,
+        extra_roots=(str(args.cwd),),
     )
     print(
         json.dumps(

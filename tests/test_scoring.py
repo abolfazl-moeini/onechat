@@ -131,6 +131,14 @@ def test_scan_workdir_collects_all_markers_and_defaults(tmp_path: Path) -> None:
     assert "rs" in skills
     assert "js" in skills
 
+    # M-33: app/ evidence and root evidence are merged, not first-match-wins.
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "package.json").write_text("{}")
+    (tmp_path / "composer.json").write_text("{}")
+    merged = detect_skills(prompt="Refactor workspace", workdir=tmp_path)
+    assert {"js", "php"} <= set(merged)
+
 
 def test_resolve_model_scores_normalizes_case_free_and_skill_aliases() -> None:
     model_scores = {
@@ -181,7 +189,12 @@ def test_short_aliases_and_alias_chains_are_detected_consistently() -> None:
 
     assert canonicalize_skill("a", {"a": "b", "b": "javascript"}) == "js"
     assert canonicalize_skill("loop", {"loop": "loop"}) == "loop"
-    assert canonicalize_skill("a", {"a": "b", "b": "a"}) == "a"
+
+    # M-32: every entry point into a malformed cycle must map to the same canonical.
+    cycle = {"a": "b", "b": "a"}
+    assert canonicalize_skill("a", cycle) == canonicalize_skill("b", cycle) == "a"
+    longer = {"a": "b", "b": "c", "c": "b"}
+    assert {canonicalize_skill(s, longer) for s in ("a", "b", "c")} == {"b"}
 
 
 def test_workdir_markers_merge_with_prompt_skills(tmp_path: Path) -> None:

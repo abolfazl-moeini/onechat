@@ -102,6 +102,22 @@ def test_doctor_reports(client: AsfClient, tmp_path: Path) -> None:
     assert "exec-a" in result.output  # executor table rendered
 
 
+def test_doctor_reports_benchmark_circuits_as_unusable(client: AsfClient) -> None:
+    """M-23: doctor must reflect the benchmark override, not just binary/key presence."""
+    from onechat import cli_doctor
+
+    client.config.benchmark.enabled = True
+    client.store.set_executor_override(
+        "exec-a", status="error", enabled_override=0, priority_override=None
+    )
+    lines: list[str] = []
+    cli_doctor._print_executors(client, lines.append)
+
+    by_id = {line.split(":", 1)[0]: line for line in lines if line.startswith("exec-")}
+    assert "usable=False" in by_id["exec-a"]
+    assert "usable=True" in by_id["exec-b"]
+
+
 def test_executors_test_command_runs(client: AsfClient) -> None:
     """`executors test` pins the executor with allow_fallback=False and must not crash."""
     result = RUNNER.invoke(cli_module.app, ["executors", "test", "exec-a"])

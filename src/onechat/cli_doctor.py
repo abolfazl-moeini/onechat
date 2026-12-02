@@ -68,9 +68,12 @@ def _print_api_keys(client: AsfClient, echo: Callable[[str], None]) -> None:
 def _print_executors(client: AsfClient, echo: Callable[[str], None]) -> bool:
     echo("executors")
     usable_count = 0
+    # M-23: report effective usability, including benchmark enabled/priority overrides.
+    effective = {s.id: s for s in _explain_specs(client)[0]}
     for spec in client.config.executors:
         executor = client.executors.get(spec.id)
-        usable = bool(executor and client.router._usable(spec))
+        eff_spec = effective.get(spec.id, spec)
+        usable = bool(executor and client.router._usable(eff_spec))
         usable_count += int(usable)
         cooldown = "yes" if _cooldown_active(client, spec.id) else "no"
         extras = []

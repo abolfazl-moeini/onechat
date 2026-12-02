@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 
 import openai
 
-from ..contracts import Event, ExecutorSpec, OnEvent, Stop, TurnRequest, TurnResult
+from ..contracts import Event, ExecutorSpec, OnEvent, Stop, TurnRequest, TurnResult, Usage
 from ..quota import parse_retry_after
 from ..redact import redact
 
@@ -134,18 +134,29 @@ class ApiExecutor:
             async with asyncio.timeout(req.timeout_s):  # wall clock over create+consume
                 stream = await self._create_with_fallback(req)
                 return await self._consume(stream, on_event, start, req)
-        except openai.RateLimitError as exc:
-            return self._quota(exc, start)
-        except (openai.AuthenticationError, openai.PermissionDeniedError) as exc:
-            return self._auth(exc, start)
-        except openai.APITimeoutError as exc:
-            return self._timeout(exc, start)
-        except openai.APIError as exc:
-            return self._error(exc, start)
-        except TimeoutError:
-            return self._timeout(RuntimeError("wall clock timeout"), start)
         except Exception as exc:  # noqa: BLE001 - Plan 02 §2: run() never raises
-            return self._error(exc, start)
+            return self._classify_exception(exc, start)
+
+    def _classify_exception(
+        self,
+        exc: Exception,
+        start: float,
+        *,
+        text: str = "",
+        usage: Usage | None = None,
+    ) -> TurnResult:
+        """Map create-time and mid-stream failures identically (M-14 keeps partial text)."""
+        if isinstance(exc, openai.RateLimitError):
+            return self._quota(exc, start, text=text, usage=usage)
+        if isinstance(exc, (openai.AuthenticationError, openai.PermissionDeniedError)):
+            return self._auth(exc, start, text=text, usage=usage)
+        if isinstance(exc, openai.APITimeoutError):
+            return self._timeout(exc, start, text=text, usage=usage)
+        if isinstance(exc, TimeoutError):
+            return self._timeout(RuntimeError("wall clock timeout"), start, text=text, usage=usage)
+        if isinstance(exc, openai.APIError):
+            return self._error(exc, start, text=text, usage=usage)
+        return self._error(exc, start, text=text, usage=usage)
 
     def _request_kwargs(self, req: TurnRequest, with_stream_options: bool) -> dict[str, object]:
         self._client_for_loop()  # ensure the loop-live client exists before creating
@@ -200,10 +211,13 @@ class ApiExecutor:
                     input_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
                     output_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
                     cost_usd = getattr(usage, "cost", None)
-        except openai.OpenAIError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - preserve partial text/usage
-            return self._error(exc, start, text="".join(texts))
+        except Exception as exc:  # noqa: BLE001 - classify with preserved text/usage (M-14)
+            return self._classify_exception(
+                exc,
+                start,
+                text="".join(texts),
+                usage=self._usage(input_tokens, output_tokens, cost_usd),
+            )
         text = "".join(texts)
         if not text:
             return self._error(RuntimeError("empty stream: no content chunks"), start)
@@ -214,9 +228,7 @@ class ApiExecutor:
             duration_s=_elapsed(start),
         )
 
-    def _usage(self, input_tokens: int, output_tokens: int, cost_usd: float | None):
-        from ..contracts import Usage
-
+    def _usage(self, input_tokens: int, output_tokens: int, cost_usd: float | None) -> Usage:
         if cost_usd is None and (
             self.spec.input_cost_per_m is not None or self.spec.output_cost_per_m is not None
         ):
@@ -241,12 +253,16 @@ class ApiExecutor:
                     if asyncio.iscoroutine(res):
                         await res
 
-    def _quota(self, exc: Exception, start: float) -> TurnResult:
+    def _quota(
+        self, exc: Exception, start: float, text: str = "", usage: Usage | None = None
+    ) -> TurnResult:
         headers = getattr(getattr(exc, "response", None), "headers", {}) or {}
         retry_after = self._retry_after(headers) or parse_retry_after(str(exc), _utc_now())
         return TurnResult(
             stop=Stop.QUOTA,
+            text=text,
             error=self._redact(str(exc)),
+            usage=usage or Usage(),
             retry_after_s=retry_after,
             duration_s=_elapsed(start),
         )
@@ -262,19 +278,37 @@ class ApiExecutor:
                 return min(max(1, math.ceil(seconds)), 30 * 86400)
         return None
 
-    def _auth(self, exc: Exception, start: float, text: str = "") -> TurnResult:
+    def _auth(
+        self, exc: Exception, start: float, text: str = "", usage: Usage | None = None
+    ) -> TurnResult:
         return TurnResult(
-            stop=Stop.AUTH, text=text, error=self._redact(str(exc)), duration_s=_elapsed(start)
+            stop=Stop.AUTH,
+            text=text,
+            error=self._redact(str(exc)),
+            usage=usage or Usage(),
+            duration_s=_elapsed(start),
         )
 
-    def _timeout(self, exc: Exception, start: float, text: str = "") -> TurnResult:
+    def _timeout(
+        self, exc: Exception, start: float, text: str = "", usage: Usage | None = None
+    ) -> TurnResult:
         return TurnResult(
-            stop=Stop.TIMEOUT, text=text, error=self._redact(str(exc)), duration_s=_elapsed(start)
+            stop=Stop.TIMEOUT,
+            text=text,
+            error=self._redact(str(exc)),
+            usage=usage or Usage(),
+            duration_s=_elapsed(start),
         )
 
-    def _error(self, exc: Exception, start: float, text: str = "") -> TurnResult:
+    def _error(
+        self, exc: Exception, start: float, text: str = "", usage: Usage | None = None
+    ) -> TurnResult:
         return TurnResult(
-            stop=Stop.ERROR, text=text, error=self._redact(str(exc)), duration_s=_elapsed(start)
+            stop=Stop.ERROR,
+            text=text,
+            error=self._redact(str(exc)),
+            usage=usage or Usage(),
+            duration_s=_elapsed(start),
         )
 
 

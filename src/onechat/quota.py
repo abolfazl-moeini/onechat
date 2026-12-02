@@ -2,6 +2,9 @@
 
 The K1 statistical window is SQLite-backed (survives restarts); only QUOTA and TIMEOUT
 count as backend failures — ERROR is our own fault and never blacklists a backend.
+A *sole usable* executor is never cooled down for a statistical failure (there is
+nowhere to fail over to); a provider-declared retry-after or a structural error still
+cools it, because retrying immediately cannot help.
 """
 
 from __future__ import annotations
@@ -300,7 +303,7 @@ class QuotaBook:
         is_structural = self._is_structural_error(spec, result, profiles)
         if sole_usable and not is_structural:
             return
-        demonstrated = existing.get("strikes", 0) >= 1
+        demonstrated = int(existing.get("strikes") or 0) >= 1
         needs_gate = self._policy.min_requests > 1 and not is_structural
         if needs_gate and not demonstrated and not self._statistically_failing(spec.id):
             return
