@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Callable
+from datetime import datetime
 from enum import IntEnum, StrEnum
 from pathlib import Path
 from typing import Literal, Protocol
 from urllib.parse import urlparse
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -41,6 +44,53 @@ class Stop(StrEnum):
     TIMEOUT = "timeout"
 
 
+_HHMM_RE = re.compile(r"^(\d{2}):(\d{2})$")
+
+
+def _parse_hhmm(value: str, *, allow_24: bool = False) -> int:
+    m = _HHMM_RE.match(value.strip())
+    if not m:
+        raise ValueError(f"invalid time {value!r}; expected HH:MM")
+    hour, minute = int(m.group(1)), int(m.group(2))
+    if allow_24 and hour == 24 and minute == 0:
+        return 24 * 60
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError(f"invalid time {value!r}; hour/minute out of range")
+    return hour * 60 + minute
+
+
+class TimeWindow(BaseModel):
+    """Half-open [start, end) daily time window evaluated in a fixed IANA timezone."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    start: str
+    end: str
+    tz: str = "UTC"
+
+    @model_validator(mode="after")
+    def _validate(self) -> TimeWindow:
+        s_min = _parse_hhmm(self.start)
+        e_min = _parse_hhmm(self.end, allow_24=True)
+        if s_min == e_min:
+            raise ValueError("TimeWindow start and end must differ")
+        try:
+            ZoneInfo(self.tz)
+        except (ZoneInfoNotFoundError, KeyError) as exc:
+            raise ValueError(f"unknown timezone {self.tz!r}") from exc
+        return self
+
+    def contains(self, now_ts: float) -> bool:
+        """Return True if now_ts (Unix epoch seconds) falls inside [start, end) in self.tz."""
+        dt = datetime.fromtimestamp(now_ts, tz=ZoneInfo(self.tz))
+        minute = dt.hour * 60 + dt.minute
+        s_min = _parse_hhmm(self.start)
+        e_min = _parse_hhmm(self.end, allow_24=True)
+        if s_min < e_min:
+            return s_min <= minute < e_min
+        return minute >= s_min or minute < e_min
+
+
 class Limits(BaseModel):
     rpm: int | None = Field(default=None, gt=0)
     rpd: int | None = Field(default=None, gt=0)
@@ -71,9 +121,19 @@ class ExecutorSpec(BaseModel):
     limits: Limits = Field(default_factory=Limits)
     priority: int = 100
     enabled: bool = True
+    active_windows: list[TimeWindow] = Field(default_factory=list)
+    inactive_windows: list[TimeWindow] = Field(default_factory=list)
     input_cost_per_m: float | None = Field(default=None, ge=0)  # USD per 1M input tokens
     output_cost_per_m: float | None = Field(default=None, ge=0)  # USD per 1M output tokens
     stream_usage: bool = True  # send stream_options={"include_usage": True} (T08/D14)
+
+    def is_active_at(self, now_ts: float) -> bool:
+        """Return True if now_ts satisfies active_windows and inactive_windows."""
+        active_ok = not self.active_windows or any(w.contains(now_ts) for w in self.active_windows)
+        inactive_hit = bool(self.inactive_windows) and any(
+            w.contains(now_ts) for w in self.inactive_windows
+        )
+        return active_ok and not inactive_hit
 
     @field_validator("only_skills", "exclude_skills", mode="before")
     @classmethod

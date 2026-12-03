@@ -31,7 +31,7 @@ suite. Never make the default suite depend on a developer's real `~/.onechat` st
 
 | Module | Responsibility |
 |---|---|
-| `contracts.py` | Public Pydantic models/protocols (`ExecutorSpec`, `Need` lives in selector, `TurnRequest/Result`, `Reply`, `Stop`) |
+| `contracts.py` | Public Pydantic models/protocols (`ExecutorSpec`, `TimeWindow`, `Need` lives in selector, `TurnRequest/Result`, `Reply`, `Stop`) |
 | `config.py` | `defaults.yaml` + user merge, packaged CLI profile registry, strict validation |
 | `selector.py` / `scoring.py` | Pure routing: tier, role/model/skill/cost filters, skill detection, scoring, alias canonicalization |
 | `quota.py` / `store.py` | Atomic usage reservations, rolling limits, cooldowns; SQLite WAL persistence, leases, turns, usage |
@@ -55,6 +55,8 @@ suite. Never make the default suite depend on a developer's real `~/.onechat` st
 3. **Hard skill gates fail closed.** `only_skills`/`exclude_skills` are enforced in selection,
    retry eligibility, and sole-usable calculations. Reject null/blank gates, unknown config
    fields, and malformed skill collections; never silently normalize them to "unrestricted".
+   `active_windows` / `inactive_windows` (`TimeWindow`) on `ExecutorSpec` are evaluated strictly
+   against the configured IANA timezone (default `UTC`) using `ZoneInfo`, independent of host local time.
 4. **Compaction never lies.** Only advance `summary_upto` over content actually represented
    in an accepted, non-blank summary. Refuse truncated/oversized summaries.
 5. **Budgets are hard.** `brief_max_chars` bounds the handoff body (the current user prompt

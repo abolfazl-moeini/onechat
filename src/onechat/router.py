@@ -348,6 +348,9 @@ class Router:
     def _usable(self, spec: Any, need: Need | None = None, tier: Tier | None = None) -> bool:
         if not getattr(spec, "enabled", True):
             return False
+        is_active_at = getattr(spec, "is_active_at", None)
+        if callable(is_active_at) and not is_active_at(self._clock()):
+            return False
         executor = self.executors.get(spec.id)
         if executor is None or not executor.available() or not self.quota.available(spec):
             return False
