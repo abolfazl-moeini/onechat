@@ -164,6 +164,43 @@ class OneChatClient:
         """Ephemeral-session teardown: turns/usage first (FK), then native rows, then the row."""
         self.store.delete_session(sid, delete_usage=True)
 
+    def submit_batch(
+        self,
+        provider: str | Any,
+        model: str,
+        items: list[dict[str, Any]],
+        *,
+        endpoint: str = "/v1/chat/completions",
+        retry_budget: int | None = None,
+        max_cost_usd: float | None = None,
+        run_id: str | None = None,
+    ) -> list[str]:
+        """Queue durable Batch API chunk(s) in SQLite and return their batch_id(s)."""
+        import uuid
+
+        from .batching.chunker import chunk_items
+        from .batching.models import Provider
+        from .batching.store import BatchStore
+
+        prov = provider if isinstance(provider, Provider) else Provider(str(provider))
+        budget = self.config.batching.default_retry_budget if retry_budget is None else retry_budget
+        bs = BatchStore(self.store)
+        chunks = chunk_items(items, provider=prov)
+        group_id = f"grp_{uuid.uuid4().hex[:12]}" if len(chunks) > 1 else None
+        return [
+            bs.create_draft(
+                prov,
+                model,
+                chunk,
+                endpoint=endpoint,
+                retry_budget=budget,
+                group_id=group_id,
+                max_cost_usd=max_cost_usd,
+                run_id=run_id,
+            )
+            for chunk in chunks
+        ]
+
     def close(self) -> None:
         """Release the store (T12b). Any later store use fails closed."""
         self.store.close()

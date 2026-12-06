@@ -12,6 +12,7 @@ from pathlib import Path
 
 import typer
 
+from .batching.cli import batch_app
 from .cli_repl import SLASH_COMMANDS, handle_slash, run_chat_turn
 from .contracts import Event, Tier
 from .sdk import AsfClient
@@ -23,6 +24,7 @@ executors_app = typer.Typer(help="executor pool management", no_args_is_help=Tru
 sessions_app = typer.Typer(help="session inspection", no_args_is_help=True)
 app.add_typer(executors_app, name="executors")
 app.add_typer(sessions_app, name="sessions")
+app.add_typer(batch_app, name="batch")
 
 _RUN_WORKDIR_OPT = typer.Option(None, "--workdir", help="working directory")
 _CHAT_WORKDIR_OPT = typer.Option(Path("."), "--workdir")

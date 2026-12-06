@@ -46,3 +46,9 @@ benchmark:
   promote_roles: [builder, code]
   selection_mode: order
   targets: []
+batching:
+  artifact_dir: ~/.onechat/batches
+  base_poll_s: 15.0
+  max_poll_s: 300.0
+  lease_ttl_s: 300.0
+  default_retry_budget: 2

@@ -165,6 +165,16 @@ class BenchmarkConfig(BaseModel):
     targets: list[BenchmarkTarget] = Field(default_factory=list)
 
 
+class BatchingConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    artifact_dir: str = "~/.onechat/batches"
+    base_poll_s: float = Field(default=15.0, gt=0)
+    max_poll_s: float = Field(default=300.0, gt=0)
+    lease_ttl_s: float = Field(default=300.0, gt=0)
+    default_retry_budget: int = Field(default=2, ge=0)
+
+
 class RouterConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -175,6 +185,7 @@ class RouterConfig(BaseModel):
     tier_policy: TierPolicy = Field(default_factory=TierPolicy)
     cooldown: CooldownPolicy = Field(default_factory=CooldownPolicy)
     benchmark: BenchmarkConfig = Field(default_factory=BenchmarkConfig)
+    batching: BatchingConfig = Field(default_factory=BatchingConfig)
     skill_routing: SkillRoutingConfig = Field(default_factory=SkillRoutingConfig)
     model_scores: dict[str, dict[str, float]] = Field(default_factory=dict)
     roles: dict[str, str] = Field(default_factory=lambda: dict(DEFAULT_ROLES))
@@ -409,6 +420,7 @@ def load_config(
         tier_policy=TierPolicy(**_section(data, "tier_policy", user_source)),
         cooldown=CooldownPolicy(**_section(data, "cooldown", user_source)),
         benchmark=BenchmarkConfig(**_section(data, "benchmark", user_source)),
+        batching=BatchingConfig(**_section(data, "batching", user_source)),
         skill_routing=SkillRoutingConfig(**_section(data, "skill_routing", user_source)),
         model_scores=dict(_section(data, "model_scores", user_source)),
         roles=dict(_section(data, "roles", user_source) or DEFAULT_ROLES),
