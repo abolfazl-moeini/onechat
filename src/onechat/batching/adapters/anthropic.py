@@ -10,7 +10,9 @@ from typing import Any
 
 from ..models import BatchItem, NormalizedUsage, ParsedItemResult, RemoteSnapshot
 from .base import (
+    atomic_stream_write,
     ensure_same_origin,
+    safe_artifact_stem,
     stdlib_json_request,
     stdlib_stream_download,
     validate_base_url,
@@ -19,6 +21,9 @@ from .base import (
 
 class AnthropicBatchAdapter:
     requires_upload = False
+    # Anthropic batches carry no caller metadata, so a lost response cannot be reconciled
+    # automatically; SUBMISSION_UNKNOWN waits for `onechat batch reconcile --remote-id`.
+    supports_reconcile = False
 
     def __init__(
         self,
@@ -39,8 +44,7 @@ class AnthropicBatchAdapter:
     def prepare_input(
         self, items: list[BatchItem], model: str, endpoint: str, dest_path: Path
     ) -> Path:
-        dest_path.parent.mkdir(parents=True, exist_ok=True)
-        with dest_path.open("w", encoding="utf-8") as fh:
+        def _lines() -> Iterator[bytes]:
             for item in items:
                 params: dict[str, Any] = {
                     "model": model,
@@ -52,11 +56,12 @@ class AnthropicBatchAdapter:
                 if item.temperature is not None:
                     params["temperature"] = item.temperature
                 params.update(item.extra_params)
-                fh.write(
+                yield (
                     json.dumps({"custom_id": item.item_key, "params": params}, ensure_ascii=False)
                     + "\n"
-                )
-        return dest_path
+                ).encode("utf-8")
+
+        return atomic_stream_write(dest_path, _lines())
 
     async def submit(
         self,
@@ -107,7 +112,7 @@ class AnthropicBatchAdapter:
             return None, None, []
         url = status.output_refs[0]
         ensure_same_origin(self._base_url, url)
-        out_path = artifact_dir / f"{remote_batch_id}.out.jsonl"
+        out_path = artifact_dir / f"{safe_artifact_stem(remote_batch_id)}.out.jsonl"
         await stdlib_stream_download(url, out_path, headers=self._headers())
         return out_path, None, list(self.iter_parse_results(out_path, None))
 

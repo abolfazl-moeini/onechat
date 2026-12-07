@@ -14,7 +14,7 @@ from ..sdk import AsfClient
 from .adapters.anthropic import AnthropicBatchAdapter
 from .adapters.gemini import GeminiDeveloperAdapter
 from .adapters.openai import OpenAIBatchAdapter
-from .models import JobState, Provider
+from .models import VALID_TRANSITIONS, BatchLeaseLost, JobState, Provider
 from .poller import BatchDaemon
 from .store import BatchStore
 
@@ -22,6 +22,15 @@ batch_app = typer.Typer(help="async native Batch API jobs", no_args_is_help=True
 _CONFIG_OPT = typer.Option(None, "--config")
 _PROVIDER_OPT = typer.Option(..., "--provider")
 _INPUT_OPT = typer.Option(..., "--input", exists=True, readable=True)
+_TERMINAL_JOB_STATES = {
+    JobState.PARSED.value,
+    JobState.COMPLETED.value,
+    JobState.PARTIAL_FAILED.value,
+    JobState.EXPIRED.value,
+    JobState.FAILED.value,
+    JobState.CANCELLED.value,
+    JobState.RESUMED.value,
+}
 
 
 def _default_adapters() -> dict[Provider, object]:
@@ -63,15 +72,19 @@ def batch_submit(
     ]
     client = AsfClient(config_path=config_path)
     try:
-        ids = client.submit_batch(
-            provider,
-            model,
-            items,
-            endpoint=endpoint,
-            retry_budget=retry_budget,
-            max_cost_usd=max_cost_usd,
-            run_id=run_id,
-        )
+        try:
+            ids = client.submit_batch(
+                provider,
+                model,
+                items,
+                endpoint=endpoint,
+                retry_budget=retry_budget,
+                max_cost_usd=max_cost_usd,
+                run_id=run_id,
+            )
+        except ValueError as exc:
+            typer.echo(json.dumps({"error": str(exc)}), err=True)
+            raise typer.Exit(code=1) from exc
         typer.echo(json.dumps({"batch_ids": ids}))
     finally:
         client.close()
@@ -102,6 +115,9 @@ def batch_results(
     client = AsfClient(config_path=config_path)
     try:
         bs = BatchStore(client.store)
+        if bs.get_job(batch_id) is None:
+            typer.echo(json.dumps({"batch_id": batch_id, "error": "Unknown batch_id"}), err=True)
+            raise typer.Exit(code=1)
         rows = bs.load_results(batch_id)
         if jsonl:
             for r in rows:
@@ -133,7 +149,15 @@ def batch_watch(
 ) -> None:
     """Poll until a batch reaches a terminal parsed/failed/cancelled state."""
     client = AsfClient(config_path=config_path)
-    terminal = {"parsed", "failed", "cancelled", "resumed"}
+    terminal = {
+        "parsed",
+        "completed",
+        "partial_failed",
+        "expired",
+        "failed",
+        "cancelled",
+        "resumed",
+    }
     try:
         daemon = _daemon_for(client)
         while True:
@@ -149,24 +173,50 @@ def batch_watch(
         client.close()
 
 
+def _cancel_remote_and_mark(daemon: BatchDaemon, batch_id: str, owner: str, job: dict) -> None:
+    """Remote-cancel first, then mark; a lease lost during the call is a clean CLI error."""
+    if job.get("remote_batch_id"):
+        adapter = daemon.adapters[Provider(job["provider"])]
+        asyncio.run(adapter.cancel(str(job["remote_batch_id"])))
+    try:
+        daemon.store.transition(batch_id, owner, JobState.CANCELLED)
+    except (BatchLeaseLost, ValueError) as exc:
+        typer.echo(json.dumps({"batch_id": batch_id, "error": str(exc)}), err=True)
+        raise typer.Exit(code=1) from exc
+
+
 @batch_app.command("cancel")
 def batch_cancel(batch_id: str, config_path: Path | None = _CONFIG_OPT) -> None:
-    """Cancel a pending/running batch job."""
+    """Cancel a pending/running batch job (idempotent once terminal)."""
     client = AsfClient(config_path=config_path)
     try:
         daemon = _daemon_for(client)
         job = daemon.store.get_job(batch_id)
         if job is None:
             raise typer.BadParameter(f"Unknown batch_id: {batch_id}")
+        if job["state"] in _TERMINAL_JOB_STATES:
+            typer.echo(json.dumps({"batch_id": batch_id, "state": job["state"], "noop": True}))
+            return
         owner = daemon._owner
-        if daemon.store.claim_job(batch_id, owner, time.time() + 60.0, time.time()):
-            try:
-                if job.get("remote_batch_id"):
-                    adapter = daemon.adapters[Provider(job["provider"])]
-                    asyncio.run(adapter.cancel(str(job["remote_batch_id"])))
-                daemon.store.transition(batch_id, owner, JobState.CANCELLED)
-            finally:
-                daemon.store.release_lease(batch_id, owner)
+        if not daemon.store.claim_job(batch_id, owner, time.time() + 60.0, time.time()):
+            typer.echo(
+                json.dumps({"batch_id": batch_id, "error": "lease held by another worker"}),
+                err=True,
+            )
+            raise typer.Exit(code=1)
+        try:
+            job = daemon.store.get_job(batch_id) or job
+            if JobState.CANCELLED not in VALID_TRANSITIONS[JobState(job["state"])]:
+                typer.echo(
+                    json.dumps(
+                        {"batch_id": batch_id, "error": f"cannot cancel from {job['state']}"}
+                    ),
+                    err=True,
+                )
+                raise typer.Exit(code=1)
+            _cancel_remote_and_mark(daemon, batch_id, owner, job)
+        finally:
+            daemon.store.release_lease(batch_id, owner)
         typer.echo(json.dumps({"batch_id": batch_id, "state": "cancelled"}))
     finally:
         client.close()

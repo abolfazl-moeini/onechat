@@ -173,33 +173,26 @@ class OneChatClient:
         endpoint: str = "/v1/chat/completions",
         retry_budget: int | None = None,
         max_cost_usd: float | None = None,
+        input_per_m: float | None = None,
+        output_per_m: float | None = None,
         run_id: str | None = None,
     ) -> list[str]:
         """Queue durable Batch API chunk(s) in SQLite and return their batch_id(s)."""
-        import uuid
+        from .batching.submit import submit_batch
 
-        from .batching.chunker import chunk_items
-        from .batching.models import Provider
-        from .batching.store import BatchStore
-
-        prov = provider if isinstance(provider, Provider) else Provider(str(provider))
-        budget = self.config.batching.default_retry_budget if retry_budget is None else retry_budget
-        bs = BatchStore(self.store)
-        chunks = chunk_items(items, provider=prov)
-        group_id = f"grp_{uuid.uuid4().hex[:12]}" if len(chunks) > 1 else None
-        return [
-            bs.create_draft(
-                prov,
-                model,
-                chunk,
-                endpoint=endpoint,
-                retry_budget=budget,
-                group_id=group_id,
-                max_cost_usd=max_cost_usd,
-                run_id=run_id,
-            )
-            for chunk in chunks
-        ]
+        return submit_batch(
+            self.store,
+            self.config.batching.default_retry_budget,
+            provider,
+            model,
+            items,
+            endpoint=endpoint,
+            retry_budget=retry_budget,
+            max_cost_usd=max_cost_usd,
+            input_per_m=input_per_m,
+            output_per_m=output_per_m,
+            run_id=run_id,
+        )
 
     def close(self) -> None:
         """Release the store (T12b). Any later store use fails closed."""

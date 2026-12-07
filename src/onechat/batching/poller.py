@@ -6,16 +6,18 @@ import asyncio
 import contextlib
 import logging
 import os
-import random
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
 
-from .accounting import ModelPrice, compute_item_cost
+from .accounting import ModelPrice
 from .adapters.base import BatchAdapter
-from .models import JobState, Provider, RemoteSnapshot
+from .artifacts import gc_artifacts as _gc_artifacts
+from .models import JobState, ParsedItemResult, Provider, RemoteSnapshot
+from .outcomes import TERMINAL_STATES, score_results, synthesize_missing, terminal_state
+from .retry import backoff_next, extract_retry_after
 from .store import BatchStore
 
 log = logging.getLogger("onechat.batch_daemon")
@@ -46,12 +48,14 @@ class BatchDaemon:
         self._clock = clock
         self._owner = f"bd-{os.getpid()}-{uuid.uuid4().hex[:8]}"
 
-    def _backoff_next(self, attempts: int, retry_after_s: float | None = None) -> float:
-        now = self._clock()
-        if retry_after_s is not None and retry_after_s > 0:
-            return now + retry_after_s
-        delay = min(self.max_poll_s, self.base_poll_s * (2 ** min(attempts, 6)))
-        return now + delay * random.uniform(0.8, 1.2)
+    def _next_poll(self, attempts: int, retry_after_s: float | None = None) -> float:
+        return backoff_next(
+            self._clock(),
+            attempts,
+            base_poll_s=self.base_poll_s,
+            max_poll_s=self.max_poll_s,
+            retry_after_s=retry_after_s,
+        )
 
     async def tick(self) -> None:
         rows = self.store.fetch_actionable(self._clock())
@@ -81,17 +85,22 @@ class BatchDaemon:
             now = self._clock()
             if not self.store.claim_job(bid, self._owner, now + self.lease_ttl_s, now):
                 continue
+            # The snapshot was read before the CAS claim; another worker may have advanced
+            # the row in between. Never act on stale state (duplicate submit risk).
+            fresh = self.store.get_job(bid)
             try:
-                await self._advance_one(adapter, row)
+                if fresh is not None:
+                    await self._advance_one(adapter, fresh)
             except Exception as exc:  # noqa: BLE001
                 log.warning("Batch %s (%s) transient error: %s", bid, provider.value, exc)
-                attempts = int(row["poll_attempts"]) + 1
+                attempts = int((fresh or row)["poll_attempts"]) + 1
+                retry_after = extract_retry_after(exc)
                 with contextlib.suppress(Exception):
                     self.store.record_transient_error(
                         bid,
                         self._owner,
                         str(exc),
-                        next_poll_at=self._backoff_next(attempts),
+                        next_poll_at=self._next_poll(attempts, retry_after),
                     )
             finally:
                 with contextlib.suppress(Exception):
@@ -110,6 +119,8 @@ class BatchDaemon:
         elif state == JobState.DOWNLOADING:
             status = await adapter.poll(str(row["remote_batch_id"]))
             await self._download_and_parse(adapter, row, status, job_dir)
+        elif state in TERMINAL_STATES:
+            await self._resume_terminal(adapter, row, job_dir)
 
     async def _handle_prepare_and_submit(
         self, adapter: BatchAdapter, row: dict[str, Any], state: JobState, job_dir: Path
@@ -142,7 +153,7 @@ class BatchDaemon:
             remote_file_id=file_id or row.get("remote_file_id"),
         )
         self.store.transition(
-            bid, self._owner, JobState.POLLING, poll_attempts=0, next_poll_at=self._backoff_next(0)
+            bid, self._owner, JobState.POLLING, poll_attempts=0, next_poll_at=self._next_poll(0)
         )
 
     async def _handle_reconcile(
@@ -161,13 +172,18 @@ class BatchDaemon:
                 poll_attempts=0,
                 next_poll_at=self._clock(),
             )
-        else:
+            return
+        if not getattr(adapter, "supports_reconcile", True):
             self.store.record_transient_error(
                 bid,
                 self._owner,
-                "submission unknown; awaiting reconcile",
+                "submission unknown; awaiting manual reconcile",
                 next_poll_at=self._clock() + 3600,
             )
+            return
+        # Reconcile is authoritative for this provider: the write-ahead POST never landed.
+        # Re-drive the upload/submit from UPLOADED instead of stranding the job forever.
+        self.store.transition(bid, self._owner, JobState.UPLOADED, next_poll_at=self._clock())
 
     async def _handle_poll(self, adapter: BatchAdapter, row: dict[str, Any], job_dir: Path) -> None:
         bid = str(row["batch_id"])
@@ -179,11 +195,52 @@ class BatchDaemon:
                 self._owner,
                 JobState.POLLING,
                 poll_attempts=attempts,
-                next_poll_at=self._backoff_next(attempts, status.retry_after_s),
+                next_poll_at=self._next_poll(attempts, status.retry_after_s),
             )
             return
         self.store.transition(bid, self._owner, JobState.DOWNLOADING)
         await self._download_and_parse(adapter, row, status, job_dir)
+
+    async def _resume_terminal(
+        self, adapter: BatchAdapter, row: dict[str, Any], job_dir: Path
+    ) -> None:
+        """Finish a crash between a terminal state and PARSED; re-attach if results are lost."""
+        bid = str(row["batch_id"])
+        if not int(row["usage_recorded"]):
+            status = await adapter.poll(str(row["remote_batch_id"]))
+            await self._download_and_parse(adapter, row, status, job_dir, record_terminal=False)
+            return
+        self.store.transition(bid, self._owner, JobState.PARSED)
+        self.store.spawn_retry_batch(bid, self._owner)
+
+    @contextlib.asynccontextmanager
+    async def _lease_heartbeat(self, bid: str) -> AsyncIterator[None]:
+        """Keep the CAS lease alive while a large artifact streams for minutes."""
+
+        async def beat() -> None:
+            interval = max(0.01, self.lease_ttl_s / 3)
+            while True:
+                await asyncio.sleep(interval)
+                self.store.renew_lease(bid, self._owner, self._clock() + self.lease_ttl_s)
+
+        task = asyncio.create_task(beat())
+        try:
+            yield
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    async def _fetch_with_lease(
+        self,
+        adapter: BatchAdapter,
+        row: dict[str, Any],
+        status: RemoteSnapshot,
+        job_dir: Path,
+    ) -> tuple[Path | None, Path | None, list[ParsedItemResult]]:
+        self.store.renew_lease(str(row["batch_id"]), self._owner, self._clock() + self.lease_ttl_s)
+        async with self._lease_heartbeat(str(row["batch_id"])):
+            return await adapter.fetch_and_parse(str(row["remote_batch_id"]), status, job_dir)
 
     async def _download_and_parse(
         self,
@@ -191,56 +248,31 @@ class BatchDaemon:
         row: dict[str, Any],
         status: RemoteSnapshot,
         job_dir: Path,
+        *,
+        record_terminal: bool = True,
     ) -> None:
         bid = str(row["batch_id"])
-        self.store.renew_lease(bid, self._owner, self._clock() + self.lease_ttl_s)
-        out_path, err_path, parsed = await adapter.fetch_and_parse(
-            str(row["remote_batch_id"]), status, job_dir
-        )
-        price = self.pricing.get(str(row["model"]))
-        scored = [
-            (
-                res,
-                float(compute_item_cost(res.usage, price))
-                if (price is not None and res.status == "succeeded")
-                else 0.0,
-            )
-            for res in parsed
-        ]
+        out_path, err_path, parsed = await self._fetch_with_lease(adapter, row, status, job_dir)
+        synthesize_missing(self.store, bid, status, parsed)
+        scored = score_results(parsed, str(row["model"]), self.pricing)
         succ = sum(1 for r, _ in scored if r.status == "succeeded")
         exp = sum(1 for r, _ in scored if r.status == "expired")
         fail = len(scored) - succ - exp
-        terminal = (
-            JobState.COMPLETED
-            if (fail == 0 and exp == 0 and succ > 0)
-            else JobState.PARTIAL_FAILED
-            if succ > 0
-            else JobState.EXPIRED
-            if exp > 0 or status.remote_state in {"expired", "JOB_STATE_EXPIRED"}
-            else JobState.FAILED
-        )
-        self.store.transition(
-            bid,
-            self._owner,
-            terminal,
-            output_path=str(out_path) if out_path else None,
-            error_path=str(err_path) if err_path else None,
-        )
+        # Results are persisted before the terminal state: a crash in between leaves the job
+        # in DOWNLOADING (re-downloadable), never terminal-but-unbilled.
         self.store.record_parsed_results(bid, self._owner, scored, now_ts=self._clock())
-        if terminal in {JobState.COMPLETED, JobState.PARTIAL_FAILED, JobState.EXPIRED}:
-            self.store.transition(bid, self._owner, JobState.PARSED)
+        if record_terminal:
+            self.store.transition(
+                bid,
+                self._owner,
+                terminal_state(succ, exp, fail, status),
+                output_path=str(out_path) if out_path else None,
+                error_path=str(err_path) if err_path else None,
+            )
+        self.store.transition(bid, self._owner, JobState.PARSED)
         if fail > 0 or exp > 0:
             self.store.spawn_retry_batch(bid, self._owner)
 
     def gc_artifacts(self, *, older_than_s: float = 86400 * 14) -> int:
         """Delete raw JSONL files older than older_than_s while preserving SQLite rows."""
-        if not self.artifact_dir.exists():
-            return 0
-        cutoff = self._clock() - older_than_s
-        removed = 0
-        for path in self.artifact_dir.rglob("*.jsonl"):
-            with contextlib.suppress(OSError):
-                if path.stat().st_mtime < cutoff:
-                    path.unlink()
-                    removed += 1
-        return removed
+        return _gc_artifacts(self.artifact_dir, now_ts=self._clock(), older_than_s=older_than_s)

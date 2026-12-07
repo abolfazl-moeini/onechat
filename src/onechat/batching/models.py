@@ -35,12 +35,23 @@ class JobState(StrEnum):
 
 VALID_TRANSITIONS: dict[JobState, frozenset[JobState]] = {
     JobState.DRAFT: frozenset({JobState.UPLOADING, JobState.SUBMITTING, JobState.CANCELLED}),
-    JobState.UPLOADING: frozenset({JobState.UPLOADED, JobState.UPLOADING, JobState.FAILED}),
+    JobState.UPLOADING: frozenset(
+        {JobState.UPLOADED, JobState.UPLOADING, JobState.FAILED, JobState.CANCELLED}
+    ),
     JobState.UPLOADED: frozenset({JobState.SUBMITTING, JobState.CANCELLED}),
     JobState.SUBMITTING: frozenset(
-        {JobState.SUBMITTED, JobState.SUBMISSION_UNKNOWN, JobState.FAILED}
+        {
+            JobState.SUBMITTED,
+            JobState.SUBMISSION_UNKNOWN,
+            JobState.FAILED,
+            JobState.CANCELLED,
+        }
     ),
-    JobState.SUBMISSION_UNKNOWN: frozenset({JobState.POLLING, JobState.FAILED}),
+    # A reconcile miss proves the write-ahead POST never landed, so the job may retry the
+    # upload/submit from UPLOADED (operator cancel stays available).
+    JobState.SUBMISSION_UNKNOWN: frozenset(
+        {JobState.POLLING, JobState.UPLOADED, JobState.FAILED, JobState.CANCELLED}
+    ),
     JobState.SUBMITTED: frozenset({JobState.POLLING, JobState.CANCELLED}),
     JobState.POLLING: frozenset(
         {
@@ -58,6 +69,7 @@ VALID_TRANSITIONS: dict[JobState, frozenset[JobState]] = {
             JobState.PARTIAL_FAILED,
             JobState.EXPIRED,
             JobState.FAILED,
+            JobState.CANCELLED,
         }
     ),
     JobState.COMPLETED: frozenset({JobState.PARSED}),

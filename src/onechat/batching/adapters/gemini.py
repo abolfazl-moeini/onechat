@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import urllib.parse
 import urllib.request
 from collections.abc import Iterator
 from pathlib import Path
@@ -13,7 +14,9 @@ from typing import Any
 from ..models import BatchItem, NormalizedUsage, ParsedItemResult, RemoteSnapshot
 from .base import (
     _NoRedirectHandler,
+    atomic_stream_write,
     ensure_same_origin,
+    safe_artifact_stem,
     stdlib_json_request,
     stdlib_stream_download,
     validate_base_url,
@@ -29,6 +32,7 @@ GEMINI_TERMINAL = {
 
 class GeminiDeveloperAdapter:
     requires_upload = True
+    supports_reconcile = True
 
     def __init__(
         self,
@@ -48,45 +52,60 @@ class GeminiDeveloperAdapter:
     def prepare_input(
         self, items: list[BatchItem], model: str, endpoint: str, dest_path: Path
     ) -> Path:
-        dest_path.parent.mkdir(parents=True, exist_ok=True)
-        with dest_path.open("w", encoding="utf-8") as fh:
+        def _lines() -> Iterator[bytes]:
             for item in items:
-                contents = [
-                    {
-                        "role": "model" if m["role"] == "assistant" else "user",
-                        "parts": [{"text": str(m["content"])}],
-                    }
-                    for m in item.messages
-                ]
+                sys_parts: list[str] = [item.system] if item.system else []
+                contents: list[dict[str, Any]] = []
+                for m in item.messages:
+                    role = str(m.get("role", "user"))
+                    text = str(m.get("content", ""))
+                    if role == "system":
+                        if text:
+                            sys_parts.append(text)
+                        continue
+                    contents.append(
+                        {
+                            "role": "model" if role == "assistant" else "user",
+                            "parts": [{"text": text}],
+                        }
+                    )
                 gen_cfg: dict[str, Any] = {"maxOutputTokens": item.max_tokens}
                 if item.temperature is not None:
                     gen_cfg["temperature"] = item.temperature
                 if item.json_schema:
                     gen_cfg["responseMimeType"] = "application/json"
                     gen_cfg["responseJsonSchema"] = item.json_schema
+                if item.extra_params:
+                    gen_cfg.update(item.extra_params)
                 req: dict[str, Any] = {"contents": contents, "generationConfig": gen_cfg}
-                if item.system:
-                    req["systemInstruction"] = {"parts": [{"text": item.system}]}
-                fh.write(
+                if sys_parts:
+                    req["systemInstruction"] = {"parts": [{"text": "\n\n".join(sys_parts)}]}
+                yield (
                     json.dumps({"key": item.item_key, "request": req}, ensure_ascii=False) + "\n"
-                )
-        return dest_path
+                ).encode("utf-8")
+
+        return atomic_stream_write(dest_path, _lines())
 
     async def _upload_file(self, jsonl_path: Path) -> str:
-        raw = jsonl_path.read_bytes()
+        size = jsonl_path.stat().st_size
         headers = {
             "x-goog-api-key": os.environ.get(self._api_key_env, "") or "unavailable",
             "Content-Type": "application/jsonl",
+            "Content-Length": str(size),
             "X-Goog-Upload-Protocol": "raw",
         }
-        req = urllib.request.Request(
-            f"{self._base_url}/upload/v1beta/files", data=raw, method="POST", headers=headers
-        )
         opener = urllib.request.build_opener(_NoRedirectHandler())
 
         def _do() -> str:
-            with opener.open(req, timeout=120.0) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+            with jsonl_path.open("rb") as fh:
+                req = urllib.request.Request(
+                    f"{self._base_url}/upload/v1beta/files",
+                    data=fh,
+                    method="POST",
+                    headers=headers,
+                )
+                with opener.open(req, timeout=120.0) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
             return str((data.get("file") or data)["name"])
 
         return await asyncio.to_thread(_do)
@@ -116,16 +135,24 @@ class GeminiDeveloperAdapter:
         )
         return str(data["name"]), file_id
 
-    async def reconcile(self, intent_id: str) -> str | None:
-        data = await stdlib_json_request(
-            f"{self._base_url}/v1beta/batches?pageSize=50",
-            method="GET",
-            headers=self._headers(),
-        )
-        for job in data.get("operations", []):
-            meta = job.get("metadata") or {}
-            if meta.get("displayName") == intent_id or job.get("displayName") == intent_id:
-                return str(job["name"])
+    async def reconcile(self, intent_id: str, *, max_pages: int = 10) -> str | None:
+        token: str | None = None
+        for _ in range(max_pages):
+            qs = "pageSize=100"
+            if token:
+                qs += f"&pageToken={urllib.parse.quote(token, safe='')}"
+            data = await stdlib_json_request(
+                f"{self._base_url}/v1beta/batches?{qs}",
+                method="GET",
+                headers=self._headers(),
+            )
+            for job in data.get("operations", []):
+                meta = job.get("metadata") or {}
+                if meta.get("displayName") == intent_id or job.get("displayName") == intent_id:
+                    return str(job["name"])
+            token = data.get("nextPageToken")
+            if not token:
+                break
         return None
 
     async def poll(self, remote_batch_id: str) -> RemoteSnapshot:
@@ -157,8 +184,7 @@ class GeminiDeveloperAdapter:
             else f"{self._base_url}/download/v1beta/{ref}:download?alt=media"
         )
         ensure_same_origin(self._base_url, url)
-        safe_id = remote_batch_id.replace("/", "_")
-        out_path = artifact_dir / f"{safe_id}.out.jsonl"
+        out_path = artifact_dir / f"{safe_artifact_stem(remote_batch_id)}.out.jsonl"
         await stdlib_stream_download(url, out_path, headers=self._headers())
         return out_path, None, list(self.iter_parse_results(out_path, None))
 
@@ -198,7 +224,7 @@ class GeminiDeveloperAdapter:
         resp = row.get("response") or {}
         cand = (resp.get("candidates") or [{}])[0]
         parts = (cand.get("content") or {}).get("parts") or []
-        text = "".join(p.get("text", "") for p in parts if "text" in p)
+        text = "".join(p.get("text", "") for p in parts if "text" in p and not p.get("thought"))
         finish = cand.get("finishReason")
         u = resp.get("usageMetadata") or {}
         usage = NormalizedUsage(

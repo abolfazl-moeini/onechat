@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import urllib.error
 import urllib.request
 from collections.abc import Iterator
@@ -17,6 +18,14 @@ from ..models import BatchItem, ParsedItemResult, RemoteSnapshot
 
 _LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 _INSECURE_TRUE = {"1", "true", "yes", "on"}
+_SAFE_STEM_RE = re.compile(r"[^a-zA-Z0-9._-]+")
+
+
+def safe_artifact_stem(remote_batch_id: str) -> str:
+    """Sanitize a remote batch ID into a single-segment filename stem (no path traversal)."""
+    cleaned = _SAFE_STEM_RE.sub("_", remote_batch_id.replace("/", "_").replace("\\", "_"))
+    cleaned = cleaned.strip("._") or "batch"
+    return cleaned[:120]
 
 
 @runtime_checkable
@@ -24,6 +33,7 @@ class BatchAdapter(Protocol):
     """6-method Batch API provider adapter contract (Rule 6: <= 7 methods)."""
 
     requires_upload: bool
+    supports_reconcile: bool
 
     def prepare_input(
         self, items: list[BatchItem], model: str, endpoint: str, dest_path: Path
@@ -92,12 +102,16 @@ def atomic_stream_write(target: Path, chunks: Iterator[bytes]) -> Path:
         os.chmod(target.parent, 0o700)
     tmp = target.with_suffix(target.suffix + ".tmp")
     try:
-        with tmp.open("wb") as fh:
-            for chunk in chunks:
-                if chunk:
-                    fh.write(chunk)
-            fh.flush()
-            os.fsync(fh.fileno())
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                for chunk in chunks:
+                    if chunk:
+                        fh.write(chunk)
+                fh.flush()
+                os.fsync(fh.fileno())
+        except BaseException:
+            raise
         with contextlib.suppress(OSError):
             os.chmod(tmp, 0o600)
         os.replace(tmp, target)

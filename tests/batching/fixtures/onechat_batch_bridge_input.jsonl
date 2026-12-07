@@ -1,0 +1,1 @@
+{"caller_custom_id":"pkt:task-1","messages":[{"role":"user","content":"Return {\"ok\": true}"}],"system":"You are a repository architecture compiler.","max_tokens":8192,"temperature":0.0,"json_schema":{"type":"object","properties":{"ok":{"type":"boolean"}}}}
