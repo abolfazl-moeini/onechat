@@ -890,3 +890,15 @@ def test_secret_in_text_and_error_streams_is_redacted_everywhere() -> None:
     raised = asyncio.run(executor(BoomRunner()).run(_req()))
     assert raised.stop == Stop.ERROR
     assert _SECRET not in (raised.error or "")
+
+
+def test_invalid_workdir_error_redacts_configured_value(tmp_path: Path) -> None:
+    secret = "configured-sentinel-value"
+    runner = FakeProcessRunner()
+    ex = executor(runner, spec(env={"SENSITIVE_VALUE": secret}))
+    result = asyncio.run(ex.run(_req(workdir=tmp_path / secret)))
+
+    assert result.stop == Stop.ERROR
+    assert secret not in (result.error or "")
+    assert "[REDACTED]" in (result.error or "")
+    assert not runner.calls
