@@ -190,7 +190,8 @@ class CliExecutor:
             if not workdir_path.is_dir():
                 return TurnResult(
                     stop=Stop.ERROR,
-                    error=f"Workdir does not exist or is not a directory: {workdir_path}",
+                    error="Workdir does not exist or is not a directory: "
+                    + self._redact(str(workdir_path)),
                     duration_s=_elapsed(start),
                 )
             stream = StreamParser(self.profile.parser)  # unknown parser: honest ERROR (T07)
@@ -214,7 +215,6 @@ class CliExecutor:
             )
             parsed = stream.finalize()
             parsed = parsed.model_copy(update={"text": self._redact(parsed.text)})
-
             return self._classify(proc, parsed, _elapsed(start))
         except Exception as exc:  # noqa: BLE001 - boundary: backend problems are values
             stop = Stop.TIMEOUT if isinstance(exc, TimeoutError) else Stop.ERROR
