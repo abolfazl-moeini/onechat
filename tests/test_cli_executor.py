@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -758,3 +760,133 @@ def test_spec_reasoning_effort_overrides_default_and_opencode_variant() -> None:
     )
     argv_oc2, _ = build_argv(opencode_prof, oc_already, _req(prompt="hello"))
     assert "opencode-go/deepseek-v4.1-flash#max" in argv_oc2
+
+
+# ---- A3 / ONECHAT-01: failure-mode contract at the executor boundary ---------------
+
+_SECRET = "sk-TESTSECRET1234567890abcdef"  # secret-shaped sentinel for SECRET_RE
+
+
+def _done_lines(text: str) -> list[str]:
+    return [
+        json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": text}}),
+        json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}),
+    ]
+
+
+def test_runner_timeout_error_is_timeout_stop_and_bounded() -> None:
+    """A3: a runner deadline (TimeoutError at the boundary) maps to Stop.TIMEOUT."""
+
+    class TimeoutRunner:
+        supports_inactivity_timeout = True
+
+        def __init__(self) -> None:
+            self.timeout_s: int | None = None
+
+        async def run(self, argv, cwd, env, stdin, timeout_s, on_line, **kw):
+            self.timeout_s = timeout_s
+            raise TimeoutError("wall-clock timeout")
+
+    runner = TimeoutRunner()
+    start = time.monotonic()
+    result = asyncio.run(executor(runner).run(_req(timeout_s=3)))
+    assert result.stop == Stop.TIMEOUT
+    assert runner.timeout_s == 3  # the injected budget is forwarded, never invented
+    assert time.monotonic() - start < 2  # bounded: no unbounded wait
+
+
+def test_hanging_child_is_bounded_by_short_timeout(tmp_path: Path) -> None:
+    """A3: a silent hanging child ends as Stop.TIMEOUT under a short injected timeout."""
+    profile = CliProfile(
+        name="sleeper",
+        binary=sys.executable,
+        new=["-c", "import time; time.sleep(30)"],
+        resume=["-c", "import time; time.sleep(30)"],
+        prompt_via="argv",
+        parser="codex_jsonl",
+    )
+    ex = CliExecutor(spec(id="sleeper-x", profile="sleeper"), profile)
+    start = time.monotonic()
+    result = asyncio.run(ex.run(_req(timeout_s=1, workdir=tmp_path)))
+    assert result.stop == Stop.TIMEOUT
+    assert time.monotonic() - start < 10  # the 30s sleep must not run to completion
+
+
+def test_broken_json_stdout_is_error_value_not_crash() -> None:
+    """A3: unparseable stdout is a classified Stop.ERROR value, never an exception."""
+    for exit_code in (0, 1):
+        runner = FakeProcessRunner(lines=["{not json", "garbage"], exit_code=exit_code)
+        result = asyncio.run(executor(runner).run(_req()))
+        assert result.stop == Stop.ERROR
+        assert result.error
+        assert "Traceback" not in result.error
+
+
+def test_exit_zero_with_error_stream_is_not_success() -> None:
+    """A3: exit 0 but an error-shaped stream (turn.failed) must not be DONE."""
+    lines = _done_lines("OK") + [
+        json.dumps({"type": "turn.failed", "error": {"message": "boom failure"}})
+    ]
+    result = asyncio.run(executor(FakeProcessRunner(lines=lines, exit_code=0)).run(_req()))
+    assert result.stop == Stop.ERROR
+    assert result.error
+
+
+def test_nonzero_exit_with_success_stream_is_not_success() -> None:
+    """A3: nonzero exit with success-shaped text must not be DONE."""
+    lines = [json.dumps({"type": "thread.started", "thread_id": "t1"})] + _done_lines("OK")
+    runner = FakeProcessRunner(lines=lines, exit_code=1, stderr_tail="crash")
+    result = asyncio.run(executor(runner).run(_req()))
+    assert result.stop == Stop.ERROR
+
+
+def test_secret_in_text_and_error_streams_is_redacted_everywhere() -> None:
+    """A3: a secret sentinel in success text, failure stderr, timeout, events, or a
+    raised runner error never reaches TurnResult/Event text or error details."""
+    seen: list[str] = []
+    ok = asyncio.run(
+        executor(FakeProcessRunner(lines=_done_lines(f"answer {_SECRET} end"), exit_code=0)).run(
+            _req(), on_event=lambda e: seen.append(e.text)
+        )
+    )
+    assert ok.stop == Stop.DONE
+    assert _SECRET not in ok.text and "[REDACTED]" in ok.text
+    assert all(_SECRET not in text for text in seen)
+
+    failed = asyncio.run(
+        executor(FakeProcessRunner(lines=[], exit_code=1, stderr_tail=f"token {_SECRET}")).run(
+            _req()
+        )
+    )
+    assert _SECRET not in (failed.error or "")
+
+    timed_out = asyncio.run(
+        executor(
+            FakeProcessRunner(
+                lines=_done_lines(f"partial {_SECRET}"),
+                exit_code=-1,
+                timeout=True,
+                stderr_tail=f"err {_SECRET}",
+            )
+        ).run(_req())
+    )
+    assert timed_out.stop == Stop.TIMEOUT
+    assert _SECRET not in timed_out.text
+    assert _SECRET not in (timed_out.error or "")
+
+    literal = "myliteralvalue99"  # configured spec.env value, not a secret shape
+    env_secret = asyncio.run(
+        executor(
+            FakeProcessRunner(lines=_done_lines(f"val {literal} end"), exit_code=0),
+            spec(env={"MYTOK": literal}),
+        ).run(_req())
+    )
+    assert literal not in env_secret.text
+
+    class BoomRunner:
+        async def run(self, *args, **kw):
+            raise RuntimeError(f"boom {_SECRET}")
+
+    raised = asyncio.run(executor(BoomRunner()).run(_req()))
+    assert raised.stop == Stop.ERROR
+    assert _SECRET not in (raised.error or "")
