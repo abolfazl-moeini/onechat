@@ -69,7 +69,49 @@ jobs:
         run: |
           python -m venv /tmp/onechat-smoke
           /tmp/onechat-smoke/bin/pip install --quiet dist/*.whl
+          test -x /tmp/onechat-smoke/bin/onechat
           /tmp/onechat-smoke/bin/onechat --help >/dev/null
+          export HOME=$(mktemp -d)
+          mkdir -p "$HOME/fakebin" "$HOME/work"
+          cat > "$HOME/fakebin/opencode" <<'FAKE'
+          #!/bin/sh
+          touch "$HOME/fake-cli-invoked"
+          printf '%s\n' '{"type":"text","sessionID":"ses_smoke","part":{"type":"text","text":"smoke ok"}}'
+          FAKE
+          chmod +x "$HOME/fakebin/opencode"
+          cat > "$HOME/config.yaml" <<'YAML'
+          executors:
+            - id: smoke-fake
+              kind: cli
+              profile: opencode
+              model: fake/model
+              tier: 2
+              capabilities: [chat]
+              cost: free
+              family: fake
+          YAML
+          cd "$HOME/work"
+          PATH="$HOME/fakebin:$PATH" /tmp/onechat-smoke/bin/onechat run hello --json --executor smoke-fake --config "$HOME/config.yaml" > "$HOME/out.json"
+          test -f "$HOME/fake-cli-invoked"
+          /tmp/onechat-smoke/bin/python - "$HOME/out.json" <<'PY'
+          import json
+          import os
+          import sys
+
+          payload = json.load(open(sys.argv[1]))
+          assert payload["stop"] == "done", payload
+          assert payload["executor_id"] == "smoke-fake", payload
+          assert payload["text"] == "smoke ok", payload
+          assert payload["session_id"], payload
+          assert payload["native_session_id"] == "ses_smoke", payload
+          assert payload["continuity_mode"] == "fresh", payload
+          assert payload["switched_from"] == [], payload
+          assert isinstance(payload["turn_idx"], int), payload
+          import onechat
+
+          venv = os.path.realpath("/tmp/onechat-smoke")
+          assert os.path.realpath(onechat.__file__).startswith(venv), onechat.__file__
+          PY
       - name: Upload validated artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
