@@ -213,11 +213,13 @@ class CliExecutor:
                 **kwargs,
             )
             parsed = stream.finalize()
+            parsed = parsed.model_copy(update={"text": self._redact(parsed.text)})
 
             return self._classify(proc, parsed, _elapsed(start))
         except Exception as exc:  # noqa: BLE001 - boundary: backend problems are values
+            stop = Stop.TIMEOUT if isinstance(exc, TimeoutError) else Stop.ERROR
             return TurnResult(
-                stop=Stop.ERROR,
+                stop=stop,
                 error=self._redact(f"{type(exc).__name__}: {exc}"),
                 duration_s=_elapsed(start),
             )
