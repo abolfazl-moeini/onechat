@@ -1013,6 +1013,7 @@ def test_codex_large_prompt_uses_verified_stdin() -> None:
     prompt = "x" * (128 * 1024 + 1)
     argv, stdin = build_argv(profile, spec(), _req(prompt=prompt))
     assert stdin == prompt and prompt not in argv
+    assert argv[-1] == "-"
     _, small = build_argv(profile, spec(), _req(prompt="small"))
     assert small is None
 

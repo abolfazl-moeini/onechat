@@ -52,3 +52,11 @@ Claude, Qwen, and Gemini fixtures are covered by the offline parser suite.
 
 The profile places exec options before resume. Local Codex 0.179.0 help was checked.
 Live resume remains unverified. Approval policy defaults are unchanged.
+
+## Prompt transport and isolation
+
+A local Codex 0.179.0 ephemeral, read-only new turn accepted stdin with the explicit
+`-` prompt marker and returned PONG. Large Codex prompts therefore use this path.
+Live resume was not verified. The Claude stream-json capture exited with an authentication
+error, so Claude stdin remains disabled. Claude MCP isolation is opt-in and uses
+`--strict-mcp-config` and `ENABLE_CLAUDEAI_MCP_SERVERS=false`.

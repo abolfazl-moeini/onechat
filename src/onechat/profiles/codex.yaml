@@ -9,6 +9,7 @@ new:    ["exec", "--json", "-m", "{model}", "{auto}", "{prompt}"]
 resume: ["exec", "--json", "-m", "{model}", "{auto}", "resume", "{session_id}", "{prompt}"]
 auto:   ["--sandbox", "workspace-write", "--skip-git-repo-check"]
 prompt_via: argv
+large_prompt_via_stdin: true
 parser: codex_jsonl
 quota_patterns: ["usage limit", "rate limit", "http 429", "insufficient_quota"]
 auth_patterns:  ["not logged in", "401 unauthorized", "unauthorized"]

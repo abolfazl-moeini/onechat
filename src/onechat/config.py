@@ -41,6 +41,7 @@ class CliProfile(BaseModel):
     auto: list[str] = Field(default_factory=list)
     unsafe_auto: list[str] = Field(default_factory=list)
     prompt_via: Literal["argv", "stdin"] = "argv"
+    large_prompt_via_stdin: bool = False
     prompt_separator: bool = True
     parser: str
     quota_patterns: list[str] = Field(default_factory=list)

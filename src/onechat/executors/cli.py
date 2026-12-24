@@ -108,8 +108,9 @@ def build_argv(
         "prompt": req.prompt,
         "workdir": resolved_workdir,
     }
-    via_stdin = profile.prompt_via == "stdin"
-    if not via_stdin and len(req.prompt.encode("utf-8")) > _MAX_ARGV_PROMPT_BYTES:
+    large = len(req.prompt.encode("utf-8")) > _MAX_ARGV_PROMPT_BYTES
+    via_stdin = profile.prompt_via == "stdin" or (profile.large_prompt_via_stdin and large)
+    if not via_stdin and large:
         raise ValueError("prompt exceeds the safe argv limit; use a profile with prompt_via: stdin")
     flag_like = req.prompt.startswith("-")
     effort_args = _effort_flags(profile, req.prompt, spec)
@@ -121,6 +122,8 @@ def build_argv(
     for element in template:
         if element == "{auto}":
             argv.extend(profile.auto)
+            if req.isolate_plugins and profile.name == "claude":
+                argv.append("--strict-mcp-config")
             if req.isolate_plugins and profile.name == "codex":
                 argv.extend(
                     [
@@ -141,6 +144,8 @@ def build_argv(
             continue
         if element == "{prompt}":
             if via_stdin:
+                if profile.name == "codex":
+                    argv.append("-")
                 continue  # prompt rides stdin
             if flag_like and profile.prompt_separator and positional_prompt:
                 argv.append("--")
@@ -216,6 +221,8 @@ class CliExecutor:
             template_argv, stdin_prompt = build_argv(self.profile, self.spec, req)
             argv = [self.profile.binary, *template_argv]
             env = _child_env(self.spec)
+            if req.isolate_plugins and self.profile.name == "claude":
+                env["ENABLE_CLAUDEAI_MCP_SERVERS"] = "false"
             env["ONECHAT_WORKDIR"] = str(workdir_path)
             if req.native_session_id:
                 env["ONECHAT_SESSION_ID"] = req.native_session_id
