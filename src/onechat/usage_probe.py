@@ -1,0 +1,259 @@
+"""Adapted from sideboard (Apache-2.0) and paradev (MIT). Offline-injectable quota probes."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import threading
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+CODEX_URL = "https://chatgpt.com/backend-api/wham/usage"
+CLAUDE_URL = "https://api.anthropic.com/api/oauth/usage"
+Status = Literal["live", "token_stale", "token_expired", "unavailable"]
+Fetch = Callable[[str, dict[str, str]], tuple[int, dict]]
+
+
+class UsageWindow(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    name: str
+    used_percent: float = Field(ge=0)
+    reset_at: float | None = None
+    applies_to_all: bool = True
+
+
+class PlanQuotaSnapshot(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    provider: Literal["codex", "claude"]
+    status: Status = "live"
+    account_key: tuple[str | None, str | None] = (None, None)
+    windows: list[UsageWindow] = Field(default_factory=list)
+    blocked: bool | None = None
+    has_credits: bool | None = None
+    unlimited: bool | None = None
+    checked_at: float
+
+
+def _mapping(value: object) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        result = float(value)
+    except OverflowError:
+        return None
+    return result if math.isfinite(result) and result >= 0 else None
+
+
+def _reset(window: dict, now: float) -> float | None:
+    absolute = _number(window.get("reset_at"))
+    delay = _number(window.get("reset_after_seconds"))
+    if absolute is not None:
+        return absolute
+    return now + delay if delay is not None else None
+
+
+def _codex_windows(limits: dict, prefix: str, now: float) -> list[UsageWindow]:
+    windows = []
+    for key in ("primary_window", "secondary_window"):
+        window = _mapping(limits.get(key))
+        used = _number(window.get("used_percent"))
+        if used is not None:
+            windows.append(
+                UsageWindow(name=prefix + key, used_percent=used, reset_at=_reset(window, now))
+            )
+    return windows
+
+
+def parse_codex_usage(
+    data: dict, *, now: float, account_key: tuple[str | None, str | None] = (None, None)
+) -> PlanQuotaSnapshot:
+    limits = _mapping(data.get("rate_limit"))
+    windows = _codex_windows(limits, "", now)
+    for extra in data.get("additional_rate_limits") or []:
+        extra = _mapping(extra)
+        name = str(extra.get("limit_name") or "additional")
+        windows.extend(_codex_windows(_mapping(extra.get("rate_limit")), name + ":", now))
+    credits = _mapping(data.get("credits"))
+    blocked = limits.get("limit_reached") is True or limits.get("allowed") is False
+    return PlanQuotaSnapshot(
+        provider="codex",
+        checked_at=now,
+        account_key=account_key,
+        windows=windows,
+        blocked=blocked,
+        has_credits=_bool(credits.get("has_credits")),
+        unlimited=_bool(credits.get("unlimited")),
+    )
+
+
+def _bool(value: object) -> bool | None:
+    return value if isinstance(value, bool) else None
+
+
+def _iso_time(value: object) -> float | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return (dt if dt.tzinfo else dt.replace(tzinfo=UTC)).timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def parse_claude_usage(data: dict, *, now: float) -> PlanQuotaSnapshot:
+    windows = []
+    for key, raw in data.items():
+        if not isinstance(raw, dict):
+            continue
+        used = _number(raw.get("utilization"))
+        if used is None:
+            continue
+        specific = ":" in key or any(model in key.lower() for model in ("sonnet", "opus", "haiku"))
+        windows.append(
+            UsageWindow(
+                name=key,
+                used_percent=used,
+                reset_at=_iso_time(raw.get("resets_at")),
+                applies_to_all=not specific,
+            )
+        )
+    return PlanQuotaSnapshot(
+        provider="claude",
+        checked_at=now,
+        windows=windows,
+        blocked=any(w.applies_to_all and w.used_percent >= 100 for w in windows),
+    )
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _fetch(url: str, headers: dict[str, str]) -> tuple[int, dict]:
+    request = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.build_opener(_NoRedirect()).open(request, timeout=10) as response:
+            data = json.loads(response.read(1_048_576))
+            return response.status, _mapping(data)
+    except urllib.error.HTTPError as exc:
+        return exc.code, {}
+
+
+def _credentials(path: Path) -> dict:
+    try:
+        with path.open(encoding="utf-8") as file:
+            return _mapping(json.loads(file.read(1_048_576)))
+    except (OSError, ValueError):
+        return {}
+
+
+def _epoch_seconds(value: object) -> float | None:
+    n = _number(value)
+    return n / 1000 if n is not None and n > 100_000_000_000 else n
+
+
+class UsageProbe:
+    """Explicit, read-only probes. Credentials never appear in snapshots or errors."""
+
+    def __init__(self, fetch: Fetch = _fetch, clock: Callable[[], float] = time.time) -> None:
+        self._fetch = fetch
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._cache: dict[tuple[str, str], tuple[PlanQuotaSnapshot, float, float]] = {}
+        self._inflight: dict[tuple[str, str], threading.Event] = {}
+
+    def codex(self, config_dir: Path, *, force: bool = False) -> PlanQuotaSnapshot:
+        return self._cached("codex", config_dir, force)
+
+    def claude(self, config_dir: Path, *, force: bool = False) -> PlanQuotaSnapshot:
+        return self._cached("claude", config_dir, force)
+
+    def _cached(self, provider: str, path: Path, force: bool) -> PlanQuotaSnapshot:
+        key = (provider, str(path.expanduser().resolve()))
+        while True:
+            with self._lock:
+                now = self._clock()
+                cached = self._cache.get(key)
+                if cached:
+                    snapshot, fresh_until, backoff_until = cached
+                    if now < backoff_until or (not force and now < fresh_until):
+                        return snapshot
+                waiting = self._inflight.get(key)
+                if waiting is None:
+                    event = self._inflight[key] = threading.Event()
+                    break
+            waiting.wait()
+            force = False
+        try:
+            snapshot, code = self._probe(provider, Path(key[1]), now)
+            recent = cached and now - cached[0].checked_at <= 1800
+            if cached and (code == 429 or (code >= 500 and recent)):
+                snapshot = cached[0]
+            backoff = now + 300 if code == 429 or code >= 500 else now
+            with self._lock:
+                self._cache[key] = (snapshot, now + 90, backoff)
+            return snapshot
+        finally:
+            with self._lock:
+                self._inflight.pop(key, None)
+                event.set()
+
+    def _probe(self, provider: str, path: Path, now: float) -> tuple[PlanQuotaSnapshot, int]:
+        empty = PlanQuotaSnapshot(provider=provider, status="token_expired", checked_at=now)
+        if provider == "codex":
+            data = _credentials(path / "auth.json")
+            tokens = _mapping(data.get("tokens"))
+            token = tokens.get("access_token")
+            account = tokens.get("account_id")
+            identity = (data.get("email"), account)
+            headers = {"Authorization": f"Bearer {token}"}
+            if account:
+                headers["chatgpt-account-id"] = str(account)
+            url = CODEX_URL
+        else:
+            data = _mapping(_credentials(path / ".credentials.json").get("claudeAiOauth"))
+            token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") or data.get("accessToken")
+            expires = _epoch_seconds(data.get("expiresAt"))
+            refresh_expires = _epoch_seconds(data.get("refreshTokenExpiresAt"))
+            if (
+                expires is not None
+                and expires <= now
+                and not os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")
+            ):
+                status = (
+                    "token_stale" if refresh_expires and refresh_expires > now else "token_expired"
+                )
+                return empty.model_copy(update={"status": status}), 401
+            identity = (None, None)
+            headers = {"Authorization": f"Bearer {token}", "anthropic-beta": "oauth-2025-04-20"}
+            url = CLAUDE_URL
+        if not isinstance(token, str) or not token:
+            return empty, 401
+        try:
+            code, payload = self._fetch(url, headers)
+        except (OSError, ValueError, TimeoutError, urllib.error.URLError):
+            code, payload = 503, {}
+        if code in (401, 403):
+            return empty, code
+        if code != 200:
+            return empty.model_copy(
+                update={"status": "unavailable"}
+            ), code if code >= 500 or code == 429 else 503
+        if provider == "codex":
+            return parse_codex_usage(payload, now=now, account_key=identity), code
+        return parse_claude_usage(payload, now=now), code
