@@ -148,3 +148,32 @@ def test_probe_handles_http_client_exception_as_unavailable(tmp_path) -> None:
     snap = probe.claude(tmp_path)
     assert snap.status == "unavailable"
     assert "secret-value" not in repr(snap)
+
+
+def test_probe_handles_malformed_json_shapes_without_raising(tmp_path) -> None:
+    from onechat.usage_probe import UsageProbe, parse_codex_usage
+
+    assert parse_codex_usage({"additional_rate_limits": 123}, now=1.0).status == "live"
+    (tmp_path / "auth.json").write_text(json.dumps({"tokens": {"access_token": "tok"}}))
+    probe = UsageProbe(fetch=lambda *_: (200, {"additional_rate_limits": 123}), clock=lambda: 100.0)
+    assert probe.codex(tmp_path).status == "live"
+
+
+def test_probe_does_not_leak_global_env_token_across_profiles_by_default(
+    tmp_path, monkeypatch
+) -> None:
+    from onechat.usage_probe import UsageProbe
+
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "global-account-a-token")
+    profile_b = tmp_path / "profile-b"
+    profile_b.mkdir()
+    calls = []
+
+    def fetch(url, headers):
+        calls.append(headers)
+        return 200, {"five_hour": {"utilization": 88}}
+
+    probe = UsageProbe(fetch=fetch, clock=lambda: 1000.0)
+    snap = probe.claude(profile_b)
+    assert snap.status == "token_expired"
+    assert calls == []

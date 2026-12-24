@@ -1031,3 +1031,33 @@ def test_claude_plugin_isolation_is_opt_in() -> None:
     normal = FakeProcessRunner(exit_code=1)
     asyncio.run(executor(normal, profile=profile).run(_req()))
     assert "--strict-mcp-config" not in normal.calls[0]["argv"]
+
+
+def test_real_auth_in_stderr_not_overridden_by_stdout_tool_text() -> None:
+    profile = CODEX.model_copy(update={"auth_patterns": ["401 unauthorized", "invalid api key"]})
+    r1 = FakeProcessRunner(
+        exit_code=1,
+        stderr_tail="401 Unauthorized",
+        lines=['{"type":"item.completed","item":{"type":"mcp_tool_call","text":"mcp tools listed"}}'],
+    )
+    res1 = asyncio.run(executor(r1, profile=profile).run(_req()))
+    assert res1.stop == Stop.AUTH
+
+    r2 = FakeProcessRunner(
+        exit_code=1,
+        stderr_tail="invalid api key",
+        lines=["prompt is too long"],
+    )
+    res2 = asyncio.run(executor(r2, profile=profile).run(_req()))
+    assert res2.stop == Stop.AUTH
+
+
+def test_reconnecting_error_in_stderr_is_not_dropped_as_noise() -> None:
+    runner = FakeProcessRunner(
+        exit_code=1,
+        stderr_tail="Error: failed while reconnecting to proxy: connection refused\n",
+    )
+    res = asyncio.run(executor(runner).run(_req()))
+    assert "reconnecting to proxy" in (res.error or "")
+    assert res.error != "no output"
+    assert res.error_kind != "structural_local"

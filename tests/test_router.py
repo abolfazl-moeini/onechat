@@ -967,6 +967,26 @@ def test_plugin_auth_retries_same_pinned_executor_once_with_isolation() -> None:
     assert [r.isolate_plugins for r in a.requests] == [False, True]
     assert not b.requests
     assert store.get_cooldown("codex") is None
+    assert store.conn.execute("SELECT COUNT(*) FROM usage").fetchone()[0] == 1
+    store.close()
+
+
+def test_plugin_auth_with_tool_event_does_not_retry() -> None:
+    from onechat.contracts import Event
+
+    class ToolThenFailExecutor(FakeExecutor):
+        async def run(self, req, on_event=None):
+            self.requests.append(req)
+            if on_event is not None:
+                on_event(Event(kind="tool", text="tool: command echo hi"))
+            return TurnResult(stop=Stop.ERROR, error_kind="plugin_mcp_auth")
+
+    a = ToolThenFailExecutor(cli_spec("codex"), [])
+    router, store, _ = make_router({"codex": a})
+    setup_session(store)
+    with pytest.raises(NoExecutorAvailable):
+        asyncio.run(router.turn("s1", "q", need_any(executor_id="codex", allow_fallback=False)))
+    assert len(a.requests) == 1
     store.close()
 
 

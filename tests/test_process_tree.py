@@ -181,3 +181,47 @@ def test_timeout_terminates_group_exactly_once(tmp_path) -> None:
     )
     assert result.timed_out is True
     assert calls == 1
+
+
+def test_stderr_noise_filter_keeps_reconnecting_error_and_empty_noise() -> None:
+    from onechat.executors.process_stderr import StderrLines
+
+    s = StderrLines()
+    assert s.feed(b"Error: failed while reconnecting to proxy: connection refused\n") == (
+        b"Error: failed while reconnecting to proxy: connection refused\n"
+    )
+    only_noise = StderrLines()
+    assert only_noise.feed(b"Node.js v23.6.0\n(node:12) Warning: test\n") == b""
+
+
+def test_terminate_group_kills_union_and_exited_leader_when_ps_fails(monkeypatch) -> None:
+    import signal
+
+    killed: list[tuple[int, int]] = []
+    monkeypatch.setattr("os.killpg", lambda pgid, sig: killed.append((pgid, sig)))
+
+    class ExitedProc:
+        pid = 55555
+        returncode = 0
+
+        async def wait(self) -> int:
+            return 0
+
+    # Exited leader + ps failure must still SIGKILL known leader group.
+    runner = AsyncProcessRunner(process_table_reader=lambda: None)
+    runner._trees[55555] = ("Mon Dec 21 08:25:20 2026", {55555}, {1}, {1})
+    asyncio.run(runner._terminate_group(ExitedProc()))  # type: ignore[arg-type]
+    assert (55555, signal.SIGKILL) in killed
+
+    # Group seen in pass 1 but absent from pass 2 must still receive SIGKILL.
+    killed.clear()
+    passes = iter([{55555, 66666}, {55555}])
+    runner2 = AsyncProcessRunner(process_table_reader=lambda: [])
+    runner2._trees[55555] = ("Mon Dec 21 08:25:20 2026", {55555, 66666}, {1}, {1})
+
+    async def fake_targets(_pid: int, *, unreaped: bool = False) -> set[int]:
+        return next(passes)
+
+    runner2._targets = fake_targets  # type: ignore[method-assign]
+    asyncio.run(runner2._terminate_group(ExitedProc()))  # type: ignore[arg-type]
+    assert (66666, signal.SIGKILL) in killed
