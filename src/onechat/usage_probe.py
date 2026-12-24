@@ -277,6 +277,8 @@ class UsageProbe:
             return empty.model_copy(
                 update={"status": "unavailable"}
             ), code if code >= 500 or code == 429 else 503
+        if not isinstance(payload, dict):
+            return empty.model_copy(update={"status": "unavailable"}), 503
         try:
             if provider == "codex":
                 return parse_codex_usage(payload, now=now, account_key=identity), code

@@ -23,12 +23,18 @@ BRIEF_HEADER = (
 BRIEF_FOOTER = "</asf-handoff>\n\n"
 
 
-_TERMINAL_CONTROL = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]")
+_TERMINAL_CONTROL = re.compile(
+    r"(?:\x1b\]|\x9d)[\s\S]*?(?:\x07|\x1b\\|\x9c)"
+    r"|(?:\x1b[P^_X]|[\x90\x98\x9e\x9f])[\s\S]*?(?:\x1b\\|\x9c)"
+    r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
+    r"|(?:\x1b\]|\x9d|\x1b[P^_X])[^\x1b\x07\x9c]*\Z"
+)
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
 
 def _clean_terminal(text: str) -> str:
     """Adapted from paradev (MIT), stablyai/orca (MIT)."""
-    return _TERMINAL_CONTROL.sub("", text)
+    return _CONTROL_CHARS.sub("", _TERMINAL_CONTROL.sub("", text))
 
 
 def _frame_context(body: str, cfg: HandoffConfig, *, keep_tail: bool = False) -> str:

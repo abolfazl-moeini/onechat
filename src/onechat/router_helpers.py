@@ -25,7 +25,8 @@ _STALE_RE = re.compile(
     r"session\b(?!\s+(?:token|cookie|quota)\b).{0,40}\b"
     r"(?:missing|expired|deleted|gone|not found|no such|does not exist)\b|"
     r"failed to (?:load|resume|open) (?:the )?(?:session|conversation|thread)\b|"
-    r"thread\b.{0,40}\bnot found\b",
+    r"\bthread(?:[\s_]id)?\s*[=:]?\s*['\"]?[\w-]{2,36}\b\s*(?:is\s+)?not found\b|"
+    r"\bno such thread\b",
     re.I,
 )
 _CODE_PROMPT_RE = re.compile(r"\b(?:review|code|implement|build|bug|test)\b", re.IGNORECASE)

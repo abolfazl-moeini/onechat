@@ -39,7 +39,13 @@ flags were read from the local `--help` output but no live end-to-end capture ex
 - CLI classification checks parsed errors and stderr for WAF responses, proxy 407 auth
   failures (using the proxy cooldown rather than 24h account auth), and local desktop
   failures before matching authentication or quota patterns. Inactivity timeouts retain
-  the timeout policy. CLI execution does not retry automatically.
+  the timeout policy. `CliExecutor` itself does not retry automatically; `Router` retries a
+  failed native session once on `stale_session` and retries Codex `plugin_mcp_auth` once
+  with isolated apps/plugins when no assistant text or tool event was produced.
+- Diagnostic (`parsed.error` + `stderr`) quota and auth signals take precedence over
+  `context_overflow`/`billing_credits` derived from `stdout` lines, so rate limits are not
+  masked by unrelated stdout content. Handoff escaping removes OSC, CSI, DCS/APC and C0/C1
+  control characters while keeping newlines and tabs.
 - These behaviors are covered by offline tests. Live provider behavior was not verified.
 
 ## Claude-family parser

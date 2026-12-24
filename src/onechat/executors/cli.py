@@ -312,8 +312,8 @@ class CliExecutor:
             else None
         )
 
-    def _failure_sources(self, proc: ProcResult, parsed) -> list[str]:
-        sources = [part for part in (parsed.error, proc.stderr_tail) if part and part.strip()]
+    def _stdout_failure_sources(self, proc: ProcResult) -> list[str]:
+        sources = []
         for line in proc.stdout_lines[-50:]:
             try:
                 event = json.loads(line)
@@ -332,6 +332,44 @@ class CliExecutor:
                 return kind
         return None
 
+    def _quota_result(self, error_text: str, retry_text: str, base: dict) -> TurnResult:
+        return TurnResult(
+            stop=Stop.QUOTA,
+            error_kind="session_quota",
+            error=self._diagnostic(error_text),
+            retry_after_s=parse_retry_after(retry_text, _utc_now())
+            or parse_retry_after(error_text, _utc_now()),
+            **base,
+        )
+
+    def _classify_diagnostic(
+        self, parsed, diagnostic: str, error_text: str, base: dict
+    ) -> TurnResult | None:
+        kind = self._failure_kind(diagnostic)
+        if kind:
+            return TurnResult(
+                stop=Stop.ERROR, error_kind=kind, error=self._diagnostic(error_text), **base
+            )
+        diag_sources = [part for part in (parsed.error, diagnostic) if part and part.strip()]
+        diag_kind = self._classify_cli_kind(diag_sources)
+        if diag_kind in ("context_overflow", "billing_credits", "plugin_mcp_auth", "runner_local"):
+            return TurnResult(
+                stop=Stop.ERROR, error_kind=diag_kind, error=self._diagnostic(error_text), **base
+            )
+        if diag_kind == "session_quota":
+            return self._quota_result(error_text, diagnostic, base)
+        diag_lower = diagnostic.lower()
+        if any(p.lower() in diag_lower for p in self.profile.auth_patterns):
+            return TurnResult(
+                stop=Stop.AUTH, error_kind="other", error=self._diagnostic(error_text), **base
+            )
+        diag_quota = any(p.lower() in diag_lower for p in self.profile.quota_patterns) or bool(
+            _QUOTA_RE.search(diag_lower)
+        )
+        if diag_quota:
+            return self._quota_result(error_text, diagnostic, base)
+        return None
+
     def _classify_failure(self, proc: ProcResult, parsed, duration: float) -> TurnResult:
         stdout_tail = "\n".join(proc.stdout_lines[-50:])[-8000:]
         error_text = " ".join(
@@ -339,37 +377,16 @@ class CliExecutor:
         ).strip()
         lowered = error_text.lower()
         diagnostic = " ".join(part for part in (parsed.error, proc.stderr_tail) if part).strip()
-        diag_lower = diagnostic.lower()
-        kind = self._failure_kind(diagnostic)
-        native = parsed.session_id
         base = dict(
-            text=parsed.text, native_session_id=native, usage=parsed.usage, duration_s=duration
+            text=parsed.text,
+            native_session_id=parsed.session_id,
+            usage=parsed.usage,
+            duration_s=duration,
         )
-        if kind:
-            return TurnResult(
-                stop=Stop.ERROR, error_kind=kind, error=self._diagnostic(error_text), **base
-            )
-        diag_kind = self._classify_cli_kind(
-            [part for part in (parsed.error, proc.stderr_tail) if part and part.strip()]
-        )
-        if diag_kind in ("context_overflow", "billing_credits", "plugin_mcp_auth", "runner_local"):
-            return TurnResult(
-                stop=Stop.ERROR, error_kind=diag_kind, error=self._diagnostic(error_text), **base
-            )
-        if diag_kind == "session_quota":
-            return TurnResult(
-                stop=Stop.QUOTA,
-                error_kind="session_quota",
-                error=self._diagnostic(error_text),
-                retry_after_s=parse_retry_after(diagnostic, _utc_now())
-                or parse_retry_after(error_text, _utc_now()),
-                **base,
-            )
-        if any(p.lower() in diag_lower for p in self.profile.auth_patterns):
-            return TurnResult(
-                stop=Stop.AUTH, error_kind="other", error=self._diagnostic(error_text), **base
-            )
-        kind = self._classify_cli_kind(self._failure_sources(proc, parsed))
+        decided = self._classify_diagnostic(parsed, diagnostic, error_text, base)
+        if decided is not None:
+            return decided
+        kind = self._classify_cli_kind(self._stdout_failure_sources(proc))
         if kind in ("context_overflow", "billing_credits", "plugin_mcp_auth", "runner_local"):
             return TurnResult(
                 stop=Stop.ERROR, error_kind=kind, error=self._diagnostic(error_text), **base
@@ -380,13 +397,7 @@ class CliExecutor:
             or bool(_QUOTA_RE.search(lowered))
         )
         if is_quota:
-            return TurnResult(
-                stop=Stop.QUOTA,
-                error_kind="session_quota",
-                error=self._diagnostic(error_text),
-                retry_after_s=parse_retry_after(error_text, _utc_now()),
-                **base,
-            )
+            return self._quota_result(error_text, error_text, base)
         if any(p.lower() in lowered for p in self.profile.auth_patterns):
             return TurnResult(
                 stop=Stop.AUTH, error_kind="other", error=self._diagnostic(error_text), **base
