@@ -18,6 +18,7 @@ class CodexFamily:
         self.session_id: str | None = None
         self._saw_completed = False
         self._input = 0
+        self._cached = 0
         self._output = 0
 
     def feed(self, line: str) -> list[Event]:
@@ -43,6 +44,7 @@ class CodexFamily:
             self._saw_completed = True
             usage = _dict_or(data.get("usage"))
             self._input += _safe_int(usage.get("input_tokens"))
+            self._cached += _safe_int(usage.get("cached_input_tokens"))
             self._output += _safe_int(usage.get("output_tokens"))
 
     def _turn_failed(self, data: dict) -> None:
@@ -92,7 +94,9 @@ class CodexFamily:
         out = Parsed(
             text="\n".join(self.texts),
             session_id=self.session_id,
-            usage=Usage(input_tokens=self._input, output_tokens=self._output),
+            usage=Usage(
+                input_tokens=self._input, output_tokens=self._output, cache_read_tokens=self._cached
+            ),
             error="; ".join(errors) or None,
             events=self.events,
         )

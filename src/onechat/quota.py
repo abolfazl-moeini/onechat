@@ -223,6 +223,10 @@ class QuotaBook:
                 result.usage.output_tokens,
                 result.usage.cost_usd,
                 result.stop.value,
+                cache_read_tokens=result.usage.cache_read_tokens,
+                cache_write_tokens=result.usage.cache_write_tokens,
+                session_cost_usd=result.usage.session_cost_usd,
+                native_id=result.native_session_id,
             )
         else:
             self._store.record_usage(
@@ -234,6 +238,10 @@ class QuotaBook:
                 output_tokens=result.usage.output_tokens,
                 cost_usd=result.usage.cost_usd,
                 stop=result.stop.value,
+                cache_read_tokens=result.usage.cache_read_tokens,
+                cache_write_tokens=result.usage.cache_write_tokens,
+                session_cost_usd=result.usage.session_cost_usd,
+                native_id=result.native_session_id,
             )
         if result.stop == Stop.DONE:
             if started_at is None:

@@ -213,6 +213,7 @@ class Router:
                 self.quota.release(reservation)
                 raise
 
+            result = self._account_session_cost(session_id, spec.id, result, resumed)
             sole = self._sole_usable(spec, eff_need, tier, specs=specs)
             self.quota.record(
                 spec,
@@ -292,6 +293,27 @@ class Router:
                 attempt.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await attempt
+
+    def _account_session_cost(
+        self, session_id: str, executor_id: str, result: TurnResult, resumed: bool
+    ) -> TurnResult:
+        usage = result.usage
+        if usage.session_cost_usd is None:
+            return result
+        native_id = result.native_session_id
+        if not native_id and resumed:
+            native = self.store.get_native(session_id, executor_id) or {}
+            native_id = native.get("native_id")
+        previous = (
+            self.store.previous_session_cost(session_id, executor_id, native_id)
+            if native_id
+            else None
+        )
+        if usage.cost_usd is None:
+            current = usage.session_cost_usd
+            delta = current - previous if previous is not None and current >= previous else current
+            usage = usage.model_copy(update={"cost_usd": delta})
+        return result.model_copy(update={"usage": usage, "native_session_id": native_id})
 
     async def _attempt(
         self,

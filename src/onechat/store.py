@@ -19,7 +19,7 @@ from .redact import make_redactor
 
 logger = logging.getLogger("onechat.store")
 
-ROUTER_SCHEMA_VERSION = 4
+ROUTER_SCHEMA_VERSION = 5
 
 
 class LeaseLost(Exception):
@@ -104,6 +104,15 @@ class Store:
         }
         if "updated_ts" not in ccols:
             self._conn.execute("ALTER TABLE cooldowns ADD COLUMN updated_ts REAL")
+        usage_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(usage)")}
+        for name, sql_type in (
+            ("cache_read_tokens", "INT"),
+            ("cache_write_tokens", "INT"),
+            ("session_cost_usd", "REAL"),
+            ("native_id", "TEXT"),
+        ):
+            if name not in usage_cols:
+                self._conn.execute(f"ALTER TABLE usage ADD COLUMN {name} {sql_type}")
         self._conn.execute(
             "INSERT INTO schema_versions(component, version) VALUES('router', ?) "
             "ON CONFLICT(component) DO UPDATE SET version=excluded.version "
@@ -302,10 +311,16 @@ class Store:
         output_tokens: int,
         cost_usd: float | None,
         stop: str,
+        *,
+        cache_read_tokens: int = 0,
+        cache_write_tokens: int = 0,
+        session_cost_usd: float | None = None,
+        native_id: str | None = None,
     ) -> None:
         self._exec(
             "INSERT INTO usage(ts, executor_id, session_id, run_id, input_tokens, "
-            "output_tokens, cost_usd, stop) VALUES(?,?,?,?,?,?,?,?)",
+            "output_tokens, cost_usd, stop, cache_read_tokens, cache_write_tokens, "
+            "session_cost_usd, native_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 ts,
                 executor_id,
@@ -315,8 +330,22 @@ class Store:
                 output_tokens,
                 cost_usd,
                 stop,
+                cache_read_tokens,
+                cache_write_tokens,
+                session_cost_usd,
+                native_id,
             ),
         )
+
+    def previous_session_cost(
+        self, session_id: str, executor_id: str, native_id: str
+    ) -> float | None:
+        row = self._query_row(
+            "SELECT session_cost_usd FROM usage WHERE session_id=? AND executor_id=? "
+            "AND native_id=? AND session_cost_usd IS NOT NULL ORDER BY id DESC LIMIT 1",
+            (session_id, executor_id, native_id),
+        )
+        return float(row["session_cost_usd"]) if row else None
 
     def reserve_usage(
         self,
@@ -365,10 +394,26 @@ class Store:
         output_tokens: int,
         cost_usd: float | None,
         stop: str,
+        *,
+        cache_read_tokens: int = 0,
+        cache_write_tokens: int = 0,
+        session_cost_usd: float | None = None,
+        native_id: str | None = None,
     ) -> None:
         self._exec(
-            "UPDATE usage SET input_tokens=?, output_tokens=?, cost_usd=?, stop=? WHERE id=?",
-            (input_tokens, output_tokens, cost_usd, stop, usage_id),
+            "UPDATE usage SET input_tokens=?, output_tokens=?, cost_usd=?, stop=?, "
+            "cache_read_tokens=?, cache_write_tokens=?, session_cost_usd=?, native_id=? WHERE id=?",
+            (
+                input_tokens,
+                output_tokens,
+                cost_usd,
+                stop,
+                cache_read_tokens,
+                cache_write_tokens,
+                session_cost_usd,
+                native_id,
+                usage_id,
+            ),
         )
 
     def release_usage(self, usage_id: int) -> None:

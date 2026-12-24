@@ -93,17 +93,27 @@ def _tool_target(tool_input: object) -> str:
     return ""
 
 
+def _model_cost(data: dict) -> float | None:
+    models = _dict_or(data.get("modelUsage")) or _dict_or(data.get("model_usage"))
+    costs = []
+    for model in models.values():
+        if isinstance(model, dict):
+            cost = _safe_cost(model.get("costUSD", model.get("cost_usd")))
+            if cost is not None:
+                costs.append(cost)
+    return _safe_cost(sum(costs)) if costs else _safe_cost(data.get("cost_usd"))
+
+
 def _cc_usage(data: dict) -> Usage:
-    """input_tokens includes cache writes/reads (T06) — they are billed input too."""
+    """Adapted from sideboard (Apache-2.0). Keep session snapshots separate from turn cost."""
     usage = _dict_or(data.get("usage"))
-
-    def _int(key: str) -> int:
-        return _safe_int(usage.get(key))
-
-    input_tokens = _int("input_tokens") + _int("cache_creation_input_tokens")
-    input_tokens += _int("cache_read_input_tokens")
+    read = _safe_int(usage.get("cache_read_input_tokens"))
+    write = _safe_int(usage.get("cache_creation_input_tokens"))
     return Usage(
-        input_tokens=input_tokens,
-        output_tokens=_int("output_tokens"),
-        cost_usd=_safe_cost(data.get("total_cost_usd")),
+        input_tokens=_safe_int(usage.get("input_tokens")) + read + write,
+        output_tokens=_safe_int(usage.get("output_tokens")),
+        cache_read_tokens=read,
+        cache_write_tokens=write,
+        cost_usd=_model_cost(data),
+        session_cost_usd=_safe_cost(data.get("total_cost_usd")),
     )
