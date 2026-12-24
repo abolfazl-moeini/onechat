@@ -667,3 +667,27 @@ def test_quota_reservation_blocks_rpm_overcommit(tmp_path) -> None:
     book.release(first)
     assert book.reserve(s, "sess-c", None) is not None
     store.close()
+
+
+def test_explicit_transport_cooldowns_are_atomic_and_do_not_strike(tmp_path) -> None:
+    from onechat.contracts import TurnResult
+
+    store, book, clock = _book(tmp_path)
+    s = spec()
+    book.record(s, TurnResult(stop=Stop.ERROR, error_kind="proxy_auth"), "sess", None, True)
+    cd = store.get_cooldown(s.id)
+    assert cd["until_ts"] == clock[0] + 300
+    assert cd["strikes"] == 0 and cd["reason"] == "proxy_auth"
+    store.set_cooldown(s.id, clock[0] + 14400, 3, "existing")
+    store.set_cooldown_at_least(s.id, clock[0], 300, "proxy_auth")
+    cd = store.get_cooldown(s.id)
+    assert (cd["until_ts"], cd["strikes"], cd["reason"]) == (clock[0] + 14400, 3, "existing")
+
+
+def test_explicit_waf_does_not_cool_down(tmp_path) -> None:
+    from onechat.contracts import TurnResult
+
+    store, book, _ = _book(tmp_path)
+    s = spec()
+    book.record(s, TurnResult(stop=Stop.ERROR, error_kind="waf_html"), "sess", None)
+    assert store.get_cooldown(s.id) is None

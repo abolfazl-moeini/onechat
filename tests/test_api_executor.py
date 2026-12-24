@@ -545,3 +545,45 @@ def test_api_executor_output_only_pricing() -> None:
     )
     result = asyncio.run(exe.run(req()))
     assert result.usage.cost_usd == pytest.approx(2.0)
+
+
+def test_waf_and_json_auth_are_distinguished() -> None:
+    for body, expected, kind in (
+        ("<html>Cloudflare Access denied</html>", Stop.ERROR, "waf_html"),
+        ('{"error":"Access denied"}', Stop.AUTH, None),
+    ):
+        exc = openai.PermissionDeniedError(
+            body,
+            response=SimpleNamespace(
+                headers={}, request=SimpleNamespace(headers={}), status_code=403
+            ),
+            body=body,
+        )
+        exe = ApiExecutor(spec(), client_factory=lambda s, error=exc: FakeOpenAI([], exc=error))
+        result = asyncio.run(exe.run(req()))
+        assert result.stop == expected
+        assert result.error_kind == kind
+
+
+def test_proxy_change_and_connection_error_replace_client(monkeypatch) -> None:
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy-one.invalid")
+    clients = []
+
+    def factory(s):
+        exc = openai.APIConnectionError(request=SimpleNamespace(headers={}))
+        client = FakeOpenAI([], exc=exc)
+        clients.append(client)
+        return client
+
+    exe = ApiExecutor(spec(), client_factory=factory)
+
+    async def scenario():
+        first = await exe.run(req())
+        assert first.stop == Stop.ERROR
+        await exe.run(req())
+        monkeypatch.setenv("HTTPS_PROXY", "http://proxy-two.invalid")
+        await exe.run(req())
+        await exe.aclose()
+
+    asyncio.run(scenario())
+    assert len(clients) == 3
