@@ -68,3 +68,57 @@ def test_stderr_retains_fatal_line_after_noise(tmp_path) -> None:
     )
     assert "FATAL ERROR" in result.stderr_tail
     assert "reconnecting" not in result.stderr_tail
+
+
+def test_cancel_during_initial_snapshot_cleans_up_child(tmp_path) -> None:
+    import asyncio
+    import contextlib
+    import os
+    import signal
+    import sys
+    from threading import Event
+
+    import pytest
+
+    from onechat.executors.process_tree import read_process_table
+
+    entered, release = Event(), Event()
+    calls = []
+
+    def reader():
+        calls.append(1)
+        if len(calls) == 1:
+            entered.set()
+            release.wait(5)
+        return read_process_table()
+
+    async def scenario():
+        pid_file = tmp_path / "pid"
+        runner = AsyncProcessRunner(process_table_reader=reader)
+        script = (
+            "import os,time,pathlib; "
+            "pathlib.Path('pid').write_text(str(os.getpid())); time.sleep(30)"
+        )
+        task = asyncio.create_task(
+            runner.run([sys.executable, "-c", script], tmp_path, None, None, 40, lambda _: None)
+        )
+        try:
+            assert await asyncio.to_thread(entered.wait, 3)
+            for _ in range(100):
+                if pid_file.exists():
+                    break
+                await asyncio.sleep(0.02)
+            pid = int(pid_file.read_text())
+            task.cancel()
+            release.set()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+            with pytest.raises(ProcessLookupError):
+                os.kill(pid, 0)
+        finally:
+            release.set()
+            if pid_file.exists():
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(int(pid_file.read_text()), signal.SIGKILL)
+
+    asyncio.run(scenario())
