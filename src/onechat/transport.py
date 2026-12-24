@@ -16,6 +16,11 @@ ErrorKind = Literal[
     "structural_local",
     "timeout_inactivity",
     "timeout_wall",
+    "session_quota",
+    "billing_credits",
+    "context_overflow",
+    "plugin_mcp_auth",
+    "runner_local",
     "other",
 ]
 
@@ -104,4 +109,28 @@ def _connection_hint(exc: BaseException, lowered: str) -> str | None:
         return "dns"
     if "connection refused" in lowered:
         return "connection_refused"
+    return None
+
+
+def classify_cli_failure_text(text: str) -> ErrorKind | None:
+    """Adapted from sideboard (Apache-2.0). Classify CLI failure messages in order."""
+    s = text.lower()
+    plugin = any(word in s for word in ("mcp", "posthog", "rmcp", "connector", "plugin"))
+    auth = any(word in s for word in ("authrequired", "authorization required", "unauthorized"))
+    if (plugin and auth) or ("rmcp" in s and any(w in s for w in ("fatal", "transport", "died"))):
+        return "plugin_mcp_auth"
+    if "invalid transport in mcp_servers" in s:
+        return "plugin_mcp_auth"
+    if re.search(r"prompt is too long|context.*(?:too long|exceed)|conversation too long", s):
+        return "context_overflow"
+    if re.search(r"credit balance is too low|out of credits|insufficient.?quota|billing", s):
+        return "billing_credits"
+    if re.search(
+        r"you've hit your|hit your (?:session|weekly|opus) limit|usage limit|resource_exhausted", s
+    ):
+        return "session_quota"
+    if re.search(r"rate.?limit|too many requests|\b429\b", s) and "reset" in s:
+        return "session_quota"
+    if re.search(r"runner local|executable not found|spawn .*enoent", s):
+        return "runner_local"
     return None

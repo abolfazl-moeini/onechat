@@ -8,6 +8,7 @@ parsed.error. Every parse/classify exception becomes an ERROR TurnResult (Rule 8
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import re
 import shutil
@@ -20,7 +21,7 @@ from ..contracts import ExecutorSpec, OnEvent, Stop, TurnRequest, TurnResult
 from ..quota import parse_retry_after
 from ..redact import make_diagnostic_redactor, make_redactor
 from ..selector import is_high_effort_benchmark
-from ..transport import ErrorKind, classify_transport_error
+from ..transport import ErrorKind, classify_cli_failure_text, classify_transport_error
 from .parsers import StreamParser
 from .process import ProcessRunner, ProcResult
 
@@ -120,6 +121,19 @@ def build_argv(
     for element in template:
         if element == "{auto}":
             argv.extend(profile.auto)
+            if req.isolate_plugins and profile.name == "codex":
+                argv.extend(
+                    [
+                        "-c",
+                        "features.apps=false",
+                        "-c",
+                        "apps._default.enabled=false",
+                        "-c",
+                        "apps.posthog.enabled=false",
+                        "-c",
+                        "features.plugins=false",
+                    ]
+                )
             if unsafe_auto_allowed():
                 argv.extend(profile.unsafe_auto)
             if effort_args and not has_effort:
@@ -285,7 +299,24 @@ class CliExecutor:
         if any(pattern.lower() in lowered for pattern in self.profile.unavailable_patterns):
             return "structural_local"
         kind, _ = classify_transport_error(RuntimeError(error_text))
-        return kind if kind in ("waf_html", "structural_local", "proxy_auth") else None
+        return (
+            kind
+            if kind in ("waf_html", "structural_local", "proxy_auth", "pre_send_transient")
+            else None
+        )
+
+    def _failure_message(self, proc: ProcResult, parsed) -> str:
+        lines = []
+        for line in proc.stdout_lines[-50:]:
+            try:
+                event = json.loads(line)
+            except (ValueError, TypeError):
+                event = None
+            if isinstance(event, dict) and event.get("type") == "system":
+                continue
+            lines.append(line)
+        tail = "\n".join(lines)[-8000:]
+        return " ".join(part for part in (parsed.error, proc.stderr_tail, tail) if part)
 
     def _classify_failure(self, proc: ProcResult, parsed, duration: float) -> TurnResult:
         stdout_tail = "\n".join(proc.stdout_lines[-50:])[-8000:]
@@ -303,18 +334,28 @@ class CliExecutor:
             return TurnResult(
                 stop=Stop.ERROR, error_kind=kind, error=self._diagnostic(error_text), **base
             )
-        is_quota = any(p.lower() in lowered for p in self.profile.quota_patterns) or bool(
-            _QUOTA_RE.search(lowered)
+        kind = classify_cli_failure_text(self._failure_message(proc, parsed))
+        if kind in ("context_overflow", "billing_credits", "plugin_mcp_auth", "runner_local"):
+            return TurnResult(
+                stop=Stop.ERROR, error_kind=kind, error=self._diagnostic(error_text), **base
+            )
+        is_quota = (
+            kind == "session_quota"
+            or any(p.lower() in lowered for p in self.profile.quota_patterns)
+            or bool(_QUOTA_RE.search(lowered))
         )
         if is_quota:
             return TurnResult(
                 stop=Stop.QUOTA,
+                error_kind="session_quota",
                 error=self._diagnostic(error_text),
                 retry_after_s=parse_retry_after(error_text, _utc_now()),
                 **base,
             )
         if any(p.lower() in lowered for p in self.profile.auth_patterns):
-            return TurnResult(stop=Stop.AUTH, error=self._diagnostic(error_text), **base)
+            return TurnResult(
+                stop=Stop.AUTH, error_kind="other", error=self._diagnostic(error_text), **base
+            )
         return TurnResult(
             stop=Stop.ERROR, error=self._diagnostic(error_text or "no output"), **base
         )

@@ -346,7 +346,18 @@ class QuotaBook:
             )
             self._propagate_sibling_cooldown(spec, until_ts, "quota", all_specs, profiles)
             return True
-        if result.error_kind in ("pre_send_transient", "waf_html"):
+        if result.error_kind == "billing_credits":
+            self._store.set_cooldown_at_least(
+                spec.id, now, self._policy.quota_cooldown_s, "billing"
+            )
+            return True
+        if result.error_kind in (
+            "pre_send_transient",
+            "waf_html",
+            "context_overflow",
+            "runner_local",
+            "plugin_mcp_auth",
+        ):
             return True
         if result.error_kind == "proxy_auth":
             self._store.set_cooldown_at_least(

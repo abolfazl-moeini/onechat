@@ -213,6 +213,7 @@ class TurnRequest(BaseModel):
     messages: list[Message] | None = None
     timeout_s: int = Field(default=1800, gt=0)
     inactivity_timeout_s: int | None = Field(default=None, ge=0)
+    isolate_plugins: bool = False
 
 
 class TurnResult(BaseModel):

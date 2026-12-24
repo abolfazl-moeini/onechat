@@ -307,6 +307,23 @@ class Router:
         executor = self.executors[spec.id]
         req = await self._build_request(session_id, spec, need, prompt, failed)
         result = await executor.run(req, on_event)
+        if (
+            result.error_kind == "plugin_mcp_auth"
+            and not req.isolate_plugins
+            and not result.text
+            and spec.kind == "cli"
+            and spec.profile == "codex"
+        ):
+            self.quota.record(
+                spec,
+                result,
+                session_id,
+                run_id,
+                all_specs=[e.spec for e in self.executors.values()],
+                profiles=self.config.profiles,
+            )
+            isolated = req.model_copy(update={"isolate_plugins": True})
+            return await executor.run(isolated, on_event), bool(req.native_session_id)
         if result.stop == Stop.ERROR and req.native_session_id and stale_session(result.error):
             self.quota.record(
                 spec,
