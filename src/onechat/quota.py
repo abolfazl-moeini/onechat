@@ -289,6 +289,13 @@ class QuotaBook:
         all_specs: list[ExecutorSpec] | None = None,
         profiles: dict[str, CliProfile] | None = None,
     ) -> None:
+        if result.error_kind in ("pre_send_transient", "waf_html"):
+            return
+        if result.error_kind == "proxy_auth":
+            self._store.set_cooldown_at_least(
+                spec.id, now, self._policy.proxy_auth_cooldown_s, "proxy_auth"
+            )
+            return
         existing = self._store.get_cooldown(spec.id) or {}
         if result.stop == Stop.QUOTA and result.retry_after_s is not None:
             until_ts = self._store.record_cooldown_failure(
@@ -300,7 +307,10 @@ class QuotaBook:
             )
             self._propagate_sibling_cooldown(spec, until_ts, "quota", all_specs, profiles)
             return
-        is_structural = self._is_structural_error(spec, result, profiles)
+        is_structural = result.error_kind == "structural_local" or (
+            result.error_kind in (None, "other")
+            and self._is_structural_error(spec, result, profiles)
+        )
         if sole_usable and not is_structural:
             return
         demonstrated = int(existing.get("strikes") or 0) >= 1

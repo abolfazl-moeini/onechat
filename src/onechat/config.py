@@ -140,6 +140,7 @@ class CooldownPolicy(BaseModel):
     timeout_cooldown_s: int = Field(default=7200, ge=0)
     error_cooldown_s: int = Field(default=14400, ge=0)
     auth_cooldown_s: int = Field(default=86400, ge=0)
+    proxy_auth_cooldown_s: int = Field(default=300, ge=0)
     backoff_strikes: list[int] = Field(default_factory=lambda: [7200, 14400, 28800, 86400])
     share_profile_cooldown: bool = True
 

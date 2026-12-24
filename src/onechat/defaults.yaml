@@ -14,6 +14,7 @@ cooldown:
   timeout_cooldown_s: 7200
   error_cooldown_s: 14400
   auth_cooldown_s: 86400
+  proxy_auth_cooldown_s: 300
   share_profile_cooldown: true
 tier_policy:
   min_tier: 1

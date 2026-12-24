@@ -465,6 +465,32 @@ class Store:
             (executor_id, until_ts, strikes, reason, updated_ts or time.time()),
         )
 
+    def set_cooldown_at_least(
+        self, executor_id: str, now_ts: float, delay_s: float, reason: str
+    ) -> float:
+        """Extend a cooldown without changing strikes or overwriting a longer reason."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                until_ts = now_ts + max(0, delay_s)
+                self._conn.execute(
+                    "INSERT INTO cooldowns(executor_id, until_ts, strikes, reason, updated_ts) "
+                    "VALUES(?,?,0,?,?) ON CONFLICT(executor_id) DO UPDATE SET "
+                    "until_ts=MAX(cooldowns.until_ts, excluded.until_ts), "
+                    "reason=CASE WHEN excluded.until_ts > cooldowns.until_ts "
+                    "THEN excluded.reason ELSE cooldowns.reason END, "
+                    "updated_ts=MAX(COALESCE(cooldowns.updated_ts, 0), excluded.updated_ts)",
+                    (executor_id, until_ts, reason, now_ts),
+                )
+                row = self._conn.execute(
+                    "SELECT until_ts FROM cooldowns WHERE executor_id=?", (executor_id,)
+                ).fetchone()
+                self._conn.commit()
+                return float(row[0])
+            except Exception:
+                self._conn.rollback()
+                raise
+
     def record_cooldown_failure(
         self,
         executor_id: str,

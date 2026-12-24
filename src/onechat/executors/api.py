@@ -24,6 +24,7 @@ import openai
 from ..contracts import Event, ExecutorSpec, OnEvent, Stop, TurnRequest, TurnResult, Usage
 from ..quota import parse_retry_after
 from ..redact import make_diagnostic_redactor
+from ..transport import classify_transport_error
 
 _GROQ_DURATION_RE = re.compile(r"(\d+(?:\.\d+)?)(h|ms|m|s)")  # longest unit first: ms before m
 _UNIT_SECONDS = {"h": 3600.0, "m": 60.0, "s": 1.0, "ms": 0.001}
@@ -121,7 +122,20 @@ class ApiExecutor:
 
     def _current_key_hash(self) -> str:
         key = os.environ.get(self.spec.api_key_env or "") or ""
-        return hashlib.sha1(key.encode("utf-8")).hexdigest()
+        proxies = [
+            os.environ.get(name, "")
+            for name in (
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "NO_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+                "no_proxy",
+            )
+        ]
+        return hashlib.sha256("\0".join([key, *proxies]).encode("utf-8")).hexdigest()
 
     async def run(self, req: TurnRequest, on_event: OnEvent | None = None) -> TurnResult:
         start = time.monotonic()
@@ -140,18 +154,35 @@ class ApiExecutor:
         text: str = "",
         usage: Usage | None = None,
     ) -> TurnResult:
-        """Map create-time and mid-stream failures identically (M-14 keeps partial text)."""
+        """Classify raw diagnostics before redacting the returned error."""
+        if isinstance(exc, openai.APIConnectionError) and self._client is not None:
+            self._stale_clients.append(self._client)
+            self._client = None
+        if isinstance(exc, (openai.APITimeoutError, TimeoutError)):
+            result = self._timeout(exc, start, text=text, usage=usage)
+            return result.model_copy(update={"error_kind": "timeout_wall"})
+        kind, hint = classify_transport_error(
+            exc,
+            status_code=getattr(exc, "status_code", None),
+            body=str(getattr(exc, "body", "") or ""),
+            text=text,
+            output_tokens=usage.output_tokens if usage else 0,
+        )
+        if kind in (
+            "proxy_auth",
+            "waf_html",
+            "structural_local",
+            "pre_send_transient",
+            "retryable_transport",
+        ):
+            result = self._error(exc, start, text=text, usage=usage)
+            return result.model_copy(update={"error_kind": kind, "transport_hint": hint})
         if isinstance(exc, openai.RateLimitError):
             return self._quota(exc, start, text=text, usage=usage)
         if isinstance(exc, (openai.AuthenticationError, openai.PermissionDeniedError)):
             return self._auth(exc, start, text=text, usage=usage)
-        if isinstance(exc, openai.APITimeoutError):
-            return self._timeout(exc, start, text=text, usage=usage)
-        if isinstance(exc, TimeoutError):
-            return self._timeout(RuntimeError("wall clock timeout"), start, text=text, usage=usage)
-        if isinstance(exc, openai.APIError):
-            return self._error(exc, start, text=text, usage=usage)
-        return self._error(exc, start, text=text, usage=usage)
+        result = self._error(exc, start, text=text, usage=usage)
+        return result.model_copy(update={"error_kind": kind, "transport_hint": hint})
 
     def _request_kwargs(self, req: TurnRequest, with_stream_options: bool) -> dict[str, object]:
         self._client_for_loop()  # ensure the loop-live client exists before creating

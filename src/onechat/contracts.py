@@ -14,6 +14,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from .transport import ErrorKind
+
 _LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 _INSECURE_TRUE = {"1", "true", "yes", "on"}
 
@@ -222,6 +224,8 @@ class TurnResult(BaseModel):
     usage: Usage = Field(default_factory=Usage)
     retry_after_s: int | None = Field(default=None, ge=0)
     error: str | None = None
+    error_kind: ErrorKind | None = None
+    transport_hint: str | None = None
     duration_s: float = Field(default=0.0, ge=0)
 
 
