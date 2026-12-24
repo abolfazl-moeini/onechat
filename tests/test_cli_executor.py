@@ -902,3 +902,42 @@ def test_invalid_workdir_error_redacts_configured_value(tmp_path: Path) -> None:
     assert secret not in (result.error or "")
     assert "[REDACTED]" in (result.error or "")
     assert not runner.calls
+
+
+def test_cli_waf_precedes_auth_and_quota_without_retry() -> None:
+    for body in (
+        "HTTP 403 <html>Cloudflare Access denied</html>",
+        "HTTP 503 <html>Cloudflare rate limit</html>",
+    ):
+        runner = FakeProcessRunner(exit_code=1, stderr_tail=body)
+        profile = CODEX.model_copy(update={"auth_patterns": ["access denied"]})
+        result = asyncio.run(executor(runner, profile=profile).run(_req()))
+        assert result.stop == Stop.ERROR
+        assert result.error_kind == "waf_html"
+        assert len(runner.calls) == 1
+
+
+def test_cli_json_access_denied_remains_auth() -> None:
+    runner = FakeProcessRunner(exit_code=1, stderr_tail='HTTP 403 {"error":"Access denied"}')
+    profile = CODEX.model_copy(update={"auth_patterns": ["access denied"]})
+    result = asyncio.run(executor(runner, profile=profile).run(_req()))
+    assert result.stop == Stop.AUTH
+
+
+def test_cli_local_failure_and_inactivity_are_structured() -> None:
+    profile = CODEX.model_copy(update={"unavailable_patterns": ["cdp"]})
+    runner = FakeProcessRunner(exit_code=1, stderr_tail="connection refused: cdp rate limit")
+    result = asyncio.run(executor(runner, profile=profile).run(_req()))
+    assert result.stop == Stop.ERROR and result.error_kind == "structural_local"
+    assert len(runner.calls) == 1
+    runner = FakeProcessRunner(timeout=True, stderr_tail="process killed after inactivity timeout")
+    result = asyncio.run(executor(runner).run(_req()))
+    assert result.stop == Stop.TIMEOUT and result.error_kind == "timeout_inactivity"
+    assert len(runner.calls) == 1
+
+
+def test_cli_stdout_cannot_claim_pre_send_failure() -> None:
+    runner = FakeProcessRunner(lines=["tool output: connection refused HTTP 503"], exit_code=1)
+    result = asyncio.run(executor(runner).run(_req()))
+    assert result.error_kind != "pre_send_transient"
+    assert len(runner.calls) == 1
