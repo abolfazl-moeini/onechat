@@ -34,6 +34,11 @@ _QUOTA_RE = re.compile(
 )
 _MAX_ARGV_PROMPT_BYTES = 128 * 1024
 _UNSAFE_TRUE = {"1", "true", "yes", "on"}
+_INHERIT_BLOCKED_KEYS = frozenset(
+    {"LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "NODE_OPTIONS", "ONECHAT_SESSION_ID"}
+)
+_ALWAYS_BLOCKED_KEYS = frozenset({"LD_PRELOAD", "DYLD_INSERT_LIBRARIES"})
+_PROXY_KEYS = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"})
 _SAFE_ENV_KEYS = frozenset(
     {
         "HOME",
@@ -59,7 +64,11 @@ def unsafe_auto_allowed() -> bool:
 def _child_env(spec: ExecutorSpec) -> dict[str, str]:
     """Minimal environment by default; opt into full inheritance per executor."""
     if spec.inherit_env:
-        env = dict(os.environ)
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if key not in _INHERIT_BLOCKED_KEYS and not key.startswith("GIT_")
+        }
     else:
         env = {
             key: value
@@ -67,7 +76,19 @@ def _child_env(spec: ExecutorSpec) -> dict[str, str]:
             if key in _SAFE_ENV_KEYS or key.startswith("LC_")
         }
     env.pop("ONECHAT_SESSION_ID", None)
-    env.update(spec.env)
+    for key, value in spec.env.items():
+        if key in _ALWAYS_BLOCKED_KEYS:
+            continue
+        if key.upper() in _PROXY_KEYS:
+            for existing in list(env):
+                if existing.upper() == key.upper():
+                    del env[existing]
+        env[key] = value
+    has_proxy = any(
+        value for key, value in env.items() if key.upper() in _PROXY_KEYS - {"NO_PROXY"}
+    )
+    if has_proxy and not any(key.upper() == "NO_PROXY" for key in env):
+        env["NO_PROXY"] = "localhost,127.0.0.1"
     return env
 
 

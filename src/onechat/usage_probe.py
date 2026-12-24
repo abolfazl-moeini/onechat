@@ -16,10 +16,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field
 
 CODEX_URL = "https://chatgpt.com/backend-api/wham/usage"
 CLAUDE_URL = "https://api.anthropic.com/api/oauth/usage"
+_UNAUTH_BACKOFF_S = (1800, 3600, 7200)
 Status = Literal["live", "token_stale", "token_expired", "unavailable"]
 Fetch = Callable[[str, dict[str, str]], tuple[int, dict]]
 
@@ -97,6 +98,7 @@ def parse_codex_usage(
     credits = _mapping(data.get("credits"))
     return PlanQuotaSnapshot(
         provider="codex",
+        status="live" if windows else "unavailable",
         checked_at=now,
         account_key=account_key,
         windows=windows,
@@ -139,6 +141,7 @@ def parse_claude_usage(data: dict, *, now: float) -> PlanQuotaSnapshot:
         )
     return PlanQuotaSnapshot(
         provider="claude",
+        status="live" if windows else "unavailable",
         checked_at=now,
         windows=windows,
         blocked=any(w.applies_to_all and w.used_percent >= 100 for w in windows),
@@ -187,9 +190,11 @@ class UsageProbe:
         self._clock = clock
         self._allow_env_token = allow_env_token
         self._lock = threading.Lock()
-        self._cache: dict[tuple[str, str], tuple[PlanQuotaSnapshot, float, float]] = {}
-        self._last_good: dict[tuple[str, str], PlanQuotaSnapshot] = {}
-        self._inflight: dict[tuple[str, str], threading.Event] = {}
+        self._cache: dict[tuple[str, str, str], tuple[PlanQuotaSnapshot, float, float]] = {}
+        self._last_good: dict[tuple[str, str, str], PlanQuotaSnapshot] = {}
+        self._inflight: dict[tuple[str, str, str], threading.Event] = {}
+        self._unauth_counts: dict[tuple[str, str, str], int] = {}
+        self._auth_gen = 0
 
     def codex(self, config_dir: Path, *, force: bool = False) -> PlanQuotaSnapshot:
         """Read-only synchronous probe; wrap with asyncio.to_thread in async callers."""
@@ -199,15 +204,33 @@ class UsageProbe:
         """Read-only synchronous probe; wrap with asyncio.to_thread in async callers."""
         return self._cached("claude", config_dir, force)
 
+    def clear_auth_backoff(self) -> None:
+        with self._lock:
+            self._auth_gen += 1
+            self._unauth_counts.clear()
+            for key, (snapshot, _, _) in list(self._cache.items()):
+                if snapshot.status in ("token_expired", "token_stale"):
+                    del self._cache[key]
+
     def _fingerprint(self, provider: str, path: Path) -> str:
         if provider == "codex":
             data = _credentials(path / "auth.json")
             tokens = _mapping(data.get("tokens"))
-            raw = f"{data.get('email')}|{tokens.get('account_id')}|{tokens.get('access_token')}"
+            api_mode = bool(os.environ.get("OPENAI_API_KEY"))
+            parts = (
+                data.get("email"),
+                tokens.get("account_id"),
+                tokens.get("access_token"),
+                api_mode,
+            )
+            raw = "|".join(str(part) for part in parts)
         else:
             data = _mapping(_credentials(path / ".credentials.json").get("claudeAiOauth"))
             env_token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") if self._allow_env_token else ""
-            raw = f"{env_token}|{data.get('accessToken')}"
+            api_mode = bool(
+                os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_BASE_URL")
+            )
+            raw = f"{env_token}|{data.get('accessToken')}|{api_mode}"
         return hashlib.sha256(raw.encode("utf-8", "ignore")).hexdigest()[:16]
 
     def _cached(self, provider: str, path: Path, force: bool) -> PlanQuotaSnapshot:
@@ -224,6 +247,7 @@ class UsageProbe:
                 waiting = self._inflight.get(key)
                 if waiting is None:
                     event = self._inflight[key] = threading.Event()
+                    started_gen = self._auth_gen
                     break
             if not waiting.wait(timeout=15.0):
                 return PlanQuotaSnapshot(
@@ -235,15 +259,23 @@ class UsageProbe:
             transient = code == 429 or code >= 500
             backoff = now + 300 if transient else now
             with self._lock:
-                if code == 200:
-                    self._last_good[key] = snapshot
-                elif code in (401, 403):
+                fresh = now + 90
+                if code in (401, 403):
+                    if started_gen != self._auth_gen:
+                        return snapshot
+                    count = self._unauth_counts.get(key, 0) + 1
+                    self._unauth_counts[key] = count
+                    backoff = now + _UNAUTH_BACKOFF_S[min(count - 1, len(_UNAUTH_BACKOFF_S) - 1)]
+                    fresh = max(fresh, backoff)
                     self._last_good.pop(key, None)
+                elif code == 200:
+                    self._unauth_counts.pop(key, None)
+                    self._last_good[key] = snapshot
                 elif transient:
                     good = self._last_good.get(key)
                     if good and (code == 429 or now - good.checked_at <= 1800):
                         snapshot = good
-                self._cache[key] = (snapshot, now + 90, backoff)
+                self._cache[key] = (snapshot, fresh, backoff)
             return snapshot
         finally:
             with self._lock:
@@ -255,6 +287,10 @@ class UsageProbe:
         if provider == "codex":
             data = _credentials(path / "auth.json")
             tokens = _mapping(data.get("tokens"))
+            if os.environ.get("OPENAI_API_KEY") or (
+                data.get("OPENAI_API_KEY") and not tokens.get("access_token")
+            ):
+                return empty.model_copy(update={"status": "unavailable"}), 204
             token = tokens.get("access_token")
             account = tokens.get("account_id")
             identity = (data.get("email"), account)
@@ -263,6 +299,8 @@ class UsageProbe:
                 headers["chatgpt-account-id"] = str(account)
             url = CODEX_URL
         else:
+            if os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_BASE_URL"):
+                return empty.model_copy(update={"status": "unavailable"}), 204
             data = _mapping(_credentials(path / ".credentials.json").get("claudeAiOauth"))
             env_token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") if self._allow_env_token else None
             token = env_token or data.get("accessToken")
@@ -296,7 +334,9 @@ class UsageProbe:
             return empty.model_copy(update={"status": "unavailable"}), 503
         try:
             if provider == "codex":
-                return parse_codex_usage(payload, now=now, account_key=identity), code
-            return parse_claude_usage(payload, now=now), code
-        except (ValueError, TypeError, ValidationError):
+                snapshot = parse_codex_usage(payload, now=now, account_key=identity)
+            else:
+                snapshot = parse_claude_usage(payload, now=now)
+            return snapshot, 503 if snapshot.status == "unavailable" else code
+        except (ValueError, TypeError):
             return empty.model_copy(update={"status": "unavailable"}), 503
