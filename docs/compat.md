@@ -23,3 +23,16 @@ flags were read from the local `--help` output but no live end-to-end capture ex
 - CLI children receive a minimal environment by default; set `inherit_env: true` on an
   executor when a backend truly needs the full parent environment.
 - Re-capture fixtures with `scripts/capture_cli.py` after any upstream CLI upgrade.
+
+## Transport diagnostics and CLI classification
+
+- Diagnostic errors additionally mask configured secrets, sensitive headers and values,
+  email addresses, and home-directory usernames. Public text retains the existing
+  conservative redaction rules.
+- API transport failures expose optional error categories and hints. Proxy authentication
+  uses the configurable 300-second cooldown without increasing strikes. HTML proxy or
+  WAF responses and pre-send transient failures do not set cooldowns.
+- CLI classification checks parsed errors and stderr for WAF responses and local desktop
+  failures before matching authentication or quota patterns. Inactivity timeouts retain
+  the timeout policy. CLI execution does not retry automatically.
+- These behaviors are covered by offline tests. Live provider behavior was not verified.

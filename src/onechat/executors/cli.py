@@ -20,6 +20,7 @@ from ..contracts import ExecutorSpec, OnEvent, Stop, TurnRequest, TurnResult
 from ..quota import parse_retry_after
 from ..redact import make_diagnostic_redactor, make_redactor
 from ..selector import is_high_effort_benchmark
+from ..transport import ErrorKind, classify_transport_error
 from .parsers import StreamParser
 from .process import ProcessRunner, ProcResult
 
@@ -241,11 +242,18 @@ class CliExecutor:
     def _classify(self, proc: ProcResult, parsed, duration: float) -> TurnResult:
         """Order per T07: timeout -> healthy exit -> quota/auth (failure text only)."""
         if proc.timed_out:
+            raw_detail = " ".join(p for p in (parsed.error, proc.stderr_tail) if p).strip()
+            kind = (
+                "timeout_inactivity"
+                if "inactivity timeout" in raw_detail.lower()
+                else "timeout_wall"
+            )
             detail = self._diagnostic(
                 " ".join(p for p in (parsed.error, proc.stderr_tail) if p).strip()
             )
             return TurnResult(
                 stop=Stop.TIMEOUT,
+                error_kind=kind,
                 text=parsed.text,
                 error=detail,
                 native_session_id=parsed.session_id,
@@ -272,16 +280,29 @@ class CliExecutor:
             )
         return self._classify_failure(proc, parsed, duration)
 
+    def _failure_kind(self, error_text: str) -> ErrorKind | None:
+        lowered = error_text.lower()
+        if any(pattern.lower() in lowered for pattern in self.profile.unavailable_patterns):
+            return "structural_local"
+        kind, _ = classify_transport_error(RuntimeError(error_text))
+        return kind if kind in ("waf_html", "structural_local") else None
+
     def _classify_failure(self, proc: ProcResult, parsed, duration: float) -> TurnResult:
         stdout_tail = "\n".join(proc.stdout_lines[-50:])[-8000:]
         error_text = " ".join(
             part for part in (parsed.error, proc.stderr_tail, stdout_tail) if part
         ).strip()
         lowered = error_text.lower()
+        diagnostic = " ".join(part for part in (parsed.error, proc.stderr_tail) if part)
+        kind = self._failure_kind(diagnostic)
         native = parsed.session_id
         base = dict(
             text=parsed.text, native_session_id=native, usage=parsed.usage, duration_s=duration
         )
+        if kind:
+            return TurnResult(
+                stop=Stop.ERROR, error_kind=kind, error=self._diagnostic(error_text), **base
+            )
         is_quota = any(p.lower() in lowered for p in self.profile.quota_patterns) or bool(
             _QUOTA_RE.search(lowered)
         )

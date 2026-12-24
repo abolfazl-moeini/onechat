@@ -87,7 +87,16 @@ _HOME = re.compile(r"""((?:/Users/|/home/|[A-Za-z]:\\Users\\))([^/\\\s"']+)""", 
 
 def _mask_quoted(match: re.Match[str]) -> str:
     value = match.group(2)
-    if len(value) <= 2:
+    key = match.group(1).rstrip(":= \t").strip("\"'").lower()
+    headers = {
+        "proxy-authorization",
+        "authorization",
+        "set-cookie",
+        "cookie",
+        "x-api-key",
+        "x-auth-token",
+    }
+    if len(value) <= 2 or (len(value[1:-1]) < 8 and key not in headers):
         return match.group(0)
     return match.group(1) + value[0] + MASK + value[0]
 

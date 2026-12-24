@@ -158,8 +158,13 @@ class ApiExecutor:
         if isinstance(exc, openai.APIConnectionError) and self._client is not None:
             self._stale_clients.append(self._client)
             self._client = None
-        if isinstance(exc, (openai.APITimeoutError, TimeoutError)):
+        if isinstance(exc, openai.APITimeoutError):
             result = self._timeout(exc, start, text=text, usage=usage)
+            return result.model_copy(update={"error_kind": "timeout_inactivity"})
+        if isinstance(exc, TimeoutError):
+            result = self._timeout(
+                RuntimeError("wall clock timeout"), start, text=text, usage=usage
+            )
             return result.model_copy(update={"error_kind": "timeout_wall"})
         kind, hint = classify_transport_error(
             exc,
@@ -168,13 +173,7 @@ class ApiExecutor:
             text=text,
             output_tokens=usage.output_tokens if usage else 0,
         )
-        if kind in (
-            "proxy_auth",
-            "waf_html",
-            "structural_local",
-            "pre_send_transient",
-            "retryable_transport",
-        ):
+        if kind not in ("none", "other"):
             result = self._error(exc, start, text=text, usage=usage)
             return result.model_copy(update={"error_kind": kind, "transport_hint": hint})
         if isinstance(exc, openai.RateLimitError):

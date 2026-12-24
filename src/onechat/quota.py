@@ -280,23 +280,21 @@ class QuotaBook:
         for sib in siblings:
             self._store.set_cooldown(sib.id, until_ts, 1, reason)
 
-    def _backend_failure(
+    def _record_immediate_failure(
         self,
         spec: ExecutorSpec,
         result: TurnResult,
         now: float,
-        sole_usable: bool,
-        all_specs: list[ExecutorSpec] | None = None,
-        profiles: dict[str, CliProfile] | None = None,
-    ) -> None:
+        all_specs: list[ExecutorSpec] | None,
+        profiles: dict[str, CliProfile] | None,
+    ) -> bool:
         if result.error_kind in ("pre_send_transient", "waf_html"):
-            return
+            return True
         if result.error_kind == "proxy_auth":
             self._store.set_cooldown_at_least(
                 spec.id, now, self._policy.proxy_auth_cooldown_s, "proxy_auth"
             )
-            return
-        existing = self._store.get_cooldown(spec.id) or {}
+            return True
         if result.stop == Stop.QUOTA and result.retry_after_s is not None:
             until_ts = self._store.record_cooldown_failure(
                 spec.id,
@@ -306,7 +304,21 @@ class QuotaBook:
                 "quota",
             )
             self._propagate_sibling_cooldown(spec, until_ts, "quota", all_specs, profiles)
+            return True
+        return False
+
+    def _backend_failure(
+        self,
+        spec: ExecutorSpec,
+        result: TurnResult,
+        now: float,
+        sole_usable: bool,
+        all_specs: list[ExecutorSpec] | None = None,
+        profiles: dict[str, CliProfile] | None = None,
+    ) -> None:
+        if self._record_immediate_failure(spec, result, now, all_specs, profiles):
             return
+        existing = self._store.get_cooldown(spec.id) or {}
         is_structural = result.error_kind == "structural_local" or (
             result.error_kind in (None, "other")
             and self._is_structural_error(spec, result, profiles)

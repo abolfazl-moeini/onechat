@@ -21,7 +21,7 @@ ErrorKind = Literal[
 
 _STATUS = re.compile(
     r"(?:\bHTTP(?:/\d(?:\.\d)?)?\s+|\bstatus(?:[_\s-]*code)?[_:\s]*|"
-    r"\berror code:\s*)(407|502|503|504)\b",
+    r"\berror code:\s*)(403|407|502|503|504)\b",
     re.I,
 )
 _LOCAL = ("127.0.0.1", "localhost", "cdp", "remote debugging", "not running")
@@ -68,7 +68,11 @@ def classify_transport_error(
         statuses.add(status_code)
     if 407 in statuses or "proxy authentication required" in lowered:
         return "proxy_auth", "proxy_authentication"
-    if is_proxy_or_waf_html_error(status_code, body or chain):
+    match = _STATUS.search(chain + "\n" + body)
+    observed_status = (
+        status_code if status_code is not None else int(match.group(1)) if match else None
+    )
+    if is_proxy_or_waf_html_error(observed_status, body or chain):
         return "waf_html", "proxy_or_waf"
     if any(word in lowered for word in _CONNECT) and any(word in lowered for word in _LOCAL):
         return "structural_local", "local_connection"
@@ -81,11 +85,13 @@ def classify_transport_error(
 
 
 def _connection_hint(exc: BaseException, lowered: str) -> str | None:
-    if isinstance(exc, ssl.SSLCertVerificationError) or "certificate verify failed" in lowered:
+    if isinstance(exc, ssl.SSLCertVerificationError) or any(
+        marker in lowered for marker in ("certificate verify failed", "sslcertverificationerror")
+    ):
         return "tls_certificate"
     if isinstance(exc, socket.gaierror) or any(
         marker in lowered
-        for marker in ("name or service not known", "name resolution", "getaddrinfo")
+        for marker in ("name or service not known", "name resolution", "getaddrinfo", "gaierror")
     ):
         return "dns"
     if "connection refused" in lowered:
