@@ -953,3 +953,31 @@ def test_failover_loop_rechecks_cooldown(tmp_path: Path) -> None:
     reply = asyncio.run(router.turn("s1", "do work", Need(capability=Capability.CODE)))
     assert reply.executor_id == "codex-fallback"
     assert reply.text == "codex"
+
+
+def test_plugin_auth_retries_same_pinned_executor_once_with_isolation() -> None:
+    a = FakeExecutor(
+        cli_spec("codex"), [TurnResult(stop=Stop.ERROR, error_kind="plugin_mcp_auth"), _ok()]
+    )
+    b = FakeExecutor(cli_spec("other"), [_ok()])
+    router, store, _ = make_router({"codex": a, "other": b})
+    setup_session(store)
+    reply = asyncio.run(router.turn("s1", "q", need_any(executor_id="codex", allow_fallback=False)))
+    assert reply.executor_id == "codex"
+    assert [r.isolate_plugins for r in a.requests] == [False, True]
+    assert not b.requests
+    assert store.get_cooldown("codex") is None
+    store.close()
+
+
+def test_plugin_auth_with_partial_text_does_not_retry() -> None:
+    a = FakeExecutor(
+        cli_spec("codex"),
+        [TurnResult(stop=Stop.ERROR, error_kind="plugin_mcp_auth", text="partial")],
+    )
+    router, store, _ = make_router({"codex": a})
+    setup_session(store)
+    with pytest.raises(NoExecutorAvailable):
+        asyncio.run(router.turn("s1", "q", need_any(executor_id="codex", allow_fallback=False)))
+    assert len(a.requests) == 1
+    store.close()

@@ -963,3 +963,28 @@ def test_cli_proxy_407_uses_proxy_cooldown_not_account_auth(tmp_path: Path) -> N
     assert cd is not None and cd["reason"] == "proxy_auth" and cd["strikes"] == 0
     assert 295 <= cd["until_ts"] - started <= 305
     store.close()
+
+
+def test_cli_failure_categories_and_isolated_codex_argv() -> None:
+    for message, stop, kind in (
+        ("MCP server posthog: AuthRequired / 401 unauthorized", Stop.ERROR, "plugin_mcp_auth"),
+        ("prompt is too long", Stop.ERROR, "context_overflow"),
+        ("credit balance is too low", Stop.ERROR, "billing_credits"),
+        ("You've hit your session limit", Stop.QUOTA, "session_quota"),
+    ):
+        runner = FakeProcessRunner(exit_code=1, stderr_tail=message)
+        result = asyncio.run(executor(runner).run(_req()))
+        assert (result.stop, result.error_kind) == (stop, kind)
+    from onechat.executors.cli import build_argv
+
+    argv, _ = build_argv(CODEX, spec(), _req(isolate_plugins=True))
+    for flag in (
+        "features.apps=false",
+        "apps._default.enabled=false",
+        "apps.posthog.enabled=false",
+        "features.plugins=false",
+    ):
+        assert argv[argv.index(flag) - 1] == "-c"
+    assert "mcp_servers.posthog.enabled=false" not in argv
+    normal, _ = build_argv(CODEX, spec(), _req())
+    assert "features.apps=false" not in normal

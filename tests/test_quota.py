@@ -745,3 +745,26 @@ def test_local_reset_grace_and_timezone_fallback() -> None:
 )
 def test_long_relative_reset_units(text: str, seconds: int) -> None:
     assert parse_retry_after(text, datetime.fromtimestamp(NOW, UTC)) == seconds
+
+
+@pytest.mark.parametrize("kind", ["context_overflow", "runner_local", "plugin_mcp_auth"])
+def test_local_failure_kinds_do_not_cool_down(tmp_path, kind) -> None:
+    from onechat.contracts import TurnResult
+
+    store, book, _ = _book(tmp_path)
+    s = spec(kind="cli", profile="codex")
+    book.record(s, TurnResult(stop=Stop.ERROR, error_kind=kind), "sess", None, True)
+    assert store.get_cooldown(s.id) is None
+    store.close()
+
+
+def test_billing_cools_even_sole_executor_without_strikes(tmp_path) -> None:
+    from onechat.contracts import TurnResult
+
+    store, book, clock = _book(tmp_path)
+    s = spec()
+    book.record(s, TurnResult(stop=Stop.ERROR, error_kind="billing_credits"), "sess", None, True)
+    cd = store.get_cooldown(s.id)
+    assert cd["reason"] == "billing" and cd["strikes"] == 0
+    assert cd["until_ts"] == clock[0] + 7200
+    store.close()

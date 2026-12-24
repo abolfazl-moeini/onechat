@@ -1,3 +1,6 @@
+import pytest
+
+
 def test_transport_classification_precedence() -> None:
     from onechat.transport import classify_transport_error, is_proxy_or_waf_html_error
 
@@ -84,3 +87,20 @@ def test_local_proxy_refusal_is_pre_send_transient_not_cdp_structural() -> None:
     assert classify_transport_error(RuntimeError("connection refused on cdp port 9222"))[0] == (
         "structural_local"
     )
+
+
+@pytest.mark.parametrize(
+    ("text", "kind"),
+    [
+        ("MCP server posthog: AuthRequired / 401 unauthorized", "plugin_mcp_auth"),
+        ("prompt is too long; rate limit", "context_overflow"),
+        ("credit balance is too low", "billing_credits"),
+        ("You've hit your session limit", "session_quota"),
+        ("runner local error: executable not found", "runner_local"),
+        ("401 unauthorized", None),
+    ],
+)
+def test_cli_failure_text_categories(text, kind) -> None:
+    from onechat.transport import classify_cli_failure_text
+
+    assert classify_cli_failure_text(text) == kind
