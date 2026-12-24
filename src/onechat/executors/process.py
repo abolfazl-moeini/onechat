@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import signal
 import time
 from collections.abc import Callable
@@ -16,6 +17,13 @@ from pathlib import Path
 from typing import Protocol
 
 from pydantic import BaseModel
+
+from .process_stderr import StderrLines
+from .process_tree import (
+    collect_signal_targets,
+    protected_groups,
+    read_process_table,
+)
 
 STDERR_TAIL_BYTES = 4096
 KILL_GRACE_S = 5.0
@@ -52,6 +60,26 @@ class AsyncProcessRunner:
 
     supports_inactivity_timeout: bool = True
 
+    def __init__(self, process_table_reader=read_process_table) -> None:
+        self._reader = process_table_reader
+        self._trees: dict[int, tuple[str | None, set[int], set[int], set[int]]] = {}
+
+    async def _snapshot(self, pid: int) -> None:
+        rows = await asyncio.to_thread(self._reader)
+        pids, groups = protected_groups(rows or [], os.getpid())
+        start = next((r.lstart for r in rows or [] if r.pid == pid), None)
+        self._trees[pid] = (start, {pid}, pids, groups)
+        if rows is not None:
+            collect_signal_targets(pid, rows, self._trees[pid][1], pids, groups, root_start=start)
+
+    async def _refresh_tree(self, pid: int) -> None:
+        state = self._trees.get(pid)
+        if state is None:
+            return
+        start, known, pids, groups = state
+        rows = await asyncio.to_thread(self._reader)
+        collect_signal_targets(pid, rows, known, pids, groups, root_start=start)
+
     async def run(
         self,
         argv: list[str],
@@ -71,6 +99,7 @@ class AsyncProcessRunner:
             stderr=asyncio.subprocess.PIPE,
             start_new_session=True,
         )
+        await self._snapshot(proc.pid)
         stdout_lines: list[str] = []
         stderr_buf = bytearray()
         stdout_budget = [MAX_STDOUT_TOTAL_BYTES]
@@ -92,6 +121,8 @@ class AsyncProcessRunner:
         except asyncio.CancelledError:
             await self._terminate_group(proc)
             raise
+        await self._terminate_group(proc)
+        self._trees.pop(proc.pid, None)
         return ProcResult(
             exit_code=proc.returncode if proc.returncode is not None else -1,
             stdout_lines=stdout_lines,
@@ -115,6 +146,7 @@ class AsyncProcessRunner:
             self._drive(proc, stdin, on_line, stdout_lines, stderr_buf, last_active, stdout_budget)
         )
         wall_deadline = time.monotonic() + timeout_s
+        next_snapshot = time.monotonic() + 1
         try:
             while not drive_task.done():
                 now = time.monotonic()
@@ -127,6 +159,9 @@ class AsyncProcessRunner:
                 step = 0.5
                 if inactivity_s and inactivity_s > 0:
                     step = min(step, max(0.05, inactivity_s - (now - last_active[0])))
+                if now >= next_snapshot:
+                    await self._refresh_tree(proc.pid)
+                    next_snapshot = time.monotonic() + 1
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(asyncio.shield(drive_task), timeout=step)
             await drive_task
@@ -160,18 +195,29 @@ class AsyncProcessRunner:
         wait_task = asyncio.ensure_future(proc.wait())
         pumps = {feed, pump_out, pump_err}
         try:
-            while pumps or not wait_task.done():
+            exited_at: float | None = None
+            while pumps or proc.returncode is None:
+                now = time.monotonic()
+                if proc.returncode is not None:
+                    exited_at = exited_at or now
+                    active = max(exited_at, last_active[0] if last_active else exited_at)
+                    if now - active >= 0.75 or now - exited_at >= 5:
+                        break
                 watch = set(pumps)
                 if not wait_task.done():
                     watch.add(wait_task)
-                done, _ = await asyncio.wait(watch, return_when=asyncio.FIRST_COMPLETED)
+                if not watch:
+                    break
+                done, _ = await asyncio.wait(
+                    watch, timeout=0.1, return_when=asyncio.FIRST_COMPLETED
+                )
                 for task in done:
                     if task is wait_task:
                         continue
                     pumps.discard(task)
                     exc = task.exception()
                     if isinstance(exc, Exception) and not isinstance(exc, _SOFT_PIPE_ERRORS):
-                        raise exc  # fail fast: the child is terminated by the caller
+                        raise exc
         finally:
             for task in pumps:
                 task.cancel()
@@ -236,33 +282,38 @@ class AsyncProcessRunner:
         buf: bytearray,
         last_active: list[float] | None = None,
     ) -> None:
+        lines = StderrLines()
         while stream is not None:
             raw = await stream.read(1024)
             if not raw:
                 break
             if last_active is not None:
                 last_active[0] = time.monotonic()
-            buf.extend(raw)
-            if len(buf) > STDERR_TAIL_BYTES:
-                del buf[: len(buf) - STDERR_TAIL_BYTES]
+            buf[:] = lines.feed(raw)[-STDERR_TAIL_BYTES:]
+
+    async def _targets(self, pid: int) -> set[int]:
+        if pid <= 1 or pid == os.getpgrp():
+            return set()
+        state = self._trees.get(pid)
+        rows = await asyncio.to_thread(self._reader)
+        if state is None:
+            return set()
+        start, known, pids, groups = state
+        if rows is None:
+            return {pid} if start is None and pid not in groups else set()
+        return collect_signal_targets(pid, rows, known, pids, groups, root_start=start)
 
     async def _terminate_group(self, proc: asyncio.subprocess.Process) -> None:
-        import contextlib
-        import os
-
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError, AttributeError):
-            with contextlib.suppress(ProcessLookupError):
-                proc.terminate()
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(proc.wait(), timeout=KILL_GRACE_S)
-        # The leader may have exited while descendants ignored SIGTERM; kill the group
-        # unconditionally so an orphaned coding agent cannot keep mutating the workspace.
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, AttributeError):
-            with contextlib.suppress(ProcessLookupError):
-                proc.kill()
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(proc.wait(), timeout=KILL_GRACE_S)
+        targets = await self._targets(proc.pid)
+        for group in targets:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(group, signal.SIGTERM)
+        if targets:
+            await asyncio.sleep(0.2)
+            targets = await self._targets(proc.pid)
+            for group in targets:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(group, signal.SIGKILL)
+        if getattr(proc, "returncode", None) is not None:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(proc.wait(), timeout=1)
