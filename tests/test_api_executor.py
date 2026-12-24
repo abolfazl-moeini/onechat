@@ -616,3 +616,32 @@ def test_proxy_rotation_replaces_successful_client(monkeypatch) -> None:
 
     asyncio.run(scenario())
     assert len(clients) == 2
+
+
+def test_waf_html_in_response_text_when_body_is_none() -> None:
+    import httpx2
+
+    response = httpx2.Response(
+        403,
+        text="<!DOCTYPE html><html>Just a moment...</html>",
+        request=httpx2.Request("POST", "https://example.com/v1/chat/completions"),
+    )
+    exc = openai.PermissionDeniedError("Forbidden", response=response, body=None)
+    exe = ApiExecutor(spec(), client_factory=lambda s: FakeOpenAI([], exc=exc))
+    result = asyncio.run(exe.run(req()))
+    assert result.stop == Stop.ERROR
+    assert result.error_kind == "waf_html"
+
+
+def test_auth_401_with_503_in_body_stays_auth() -> None:
+    import httpx2
+
+    response = httpx2.Response(
+        401,
+        text='{"error":"invalid api key (upstream status 503)"}',
+        request=httpx2.Request("POST", "https://example.com/v1/chat/completions"),
+    )
+    exc = openai.AuthenticationError("invalid api key", response=response, body={"error": "bad"})
+    exe = ApiExecutor(spec(), client_factory=lambda s: FakeOpenAI([], exc=exc))
+    result = asyncio.run(exe.run(req()))
+    assert result.stop == Stop.AUTH

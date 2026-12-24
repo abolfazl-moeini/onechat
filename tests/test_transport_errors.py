@@ -35,3 +35,18 @@ def test_typed_nested_transport_errors_have_safe_hints() -> None:
         exc = RuntimeError("Connection error.")
         exc.__cause__ = cause
         assert classify_transport_error(exc) == ("pre_send_transient", hint)
+
+
+def test_explicit_auth_and_quota_statuses_are_not_overridden_by_body_text() -> None:
+    from onechat.transport import classify_transport_error
+
+    assert classify_transport_error(
+        RuntimeError("invalid key near status 503 unexpected eof"),
+        status_code=401,
+        body="status 503",
+    ) == ("other", None)
+    assert classify_transport_error(
+        RuntimeError("rate limit exceeded after status 503"),
+        status_code=429,
+        body="status 503",
+    ) == ("other", None)

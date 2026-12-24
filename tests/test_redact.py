@@ -127,3 +127,21 @@ def test_diagnostic_preserves_nonsecret_quoted_values() -> None:
 
     text = '{"token":"true","secret":"null","password":"abc"}'
     assert redact_diagnostic(text) == text
+
+
+def test_diagnostic_masks_all_cookie_header_pairs() -> None:
+    from onechat.redact import redact_diagnostic
+
+    cookie = redact_diagnostic("Cookie: session=supersecret; cf_clearance=xyz123456; status=502")
+    assert "supersecret" not in cookie
+    assert "cf_clearance" not in cookie
+    assert "xyz123456" not in cookie
+    assert "status=502" in cookie
+    assert redact_diagnostic(cookie) == cookie
+
+    set_cookie = redact_diagnostic("Set-Cookie: sid=abc; __Secure-token=secret9999; HttpOnly")
+    assert "sid=abc" not in set_cookie
+    assert "__Secure-token" not in set_cookie
+    assert "secret9999" not in set_cookie
+    assert "HttpOnly" in set_cookie
+    assert redact_diagnostic(set_cookie) == set_cookie
