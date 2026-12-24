@@ -581,3 +581,37 @@ def test_cc_child_events_do_not_steal_parent_session_or_usage() -> None:
     ]
     parsed = parse("claude_stream_json", [json.dumps(e) for e in events])
     assert parsed.session_id == "main" and parsed.text == "parent"
+
+
+def test_cc_usage_separates_model_cost_cache_and_session_snapshot() -> None:
+    for key, cost_key in (("modelUsage", "costUSD"), ("model_usage", "cost_usd")):
+        event = {
+            "type": "result",
+            "result": "ok",
+            "total_cost_usd": 0.8,
+            key: {"opus": {cost_key: 0.2}, "sonnet": {cost_key: 0.05}},
+            "usage": {
+                "input_tokens": 10,
+                "cache_read_input_tokens": 4,
+                "cache_creation_input_tokens": 3,
+                "output_tokens": 2,
+            },
+        }
+        usage = parse("claude_stream_json", [json.dumps(event)]).usage
+        assert usage.cost_usd == pytest.approx(0.25)
+        assert usage.session_cost_usd == 0.8
+        assert (usage.input_tokens, usage.cache_read_tokens, usage.cache_write_tokens) == (17, 4, 3)
+
+
+def test_codex_cached_tokens_are_not_added_to_totals() -> None:
+    event = {
+        "type": "turn.completed",
+        "usage": {
+            "input_tokens": 10,
+            "cached_input_tokens": 4,
+            "output_tokens": 5,
+            "reasoning_output_tokens": 3,
+        },
+    }
+    usage = parse("codex_jsonl", [json.dumps(event)]).usage
+    assert (usage.input_tokens, usage.output_tokens, usage.cache_read_tokens) == (10, 5, 4)

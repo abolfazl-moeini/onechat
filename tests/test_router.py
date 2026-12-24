@@ -981,3 +981,38 @@ def test_plugin_auth_with_partial_text_does_not_retry() -> None:
         asyncio.run(router.turn("s1", "q", need_any(executor_id="codex", allow_fallback=False)))
     assert len(a.requests) == 1
     store.close()
+
+
+def test_resume_cost_uses_persisted_session_delta() -> None:
+    from onechat.contracts import Usage
+
+    a = FakeExecutor(
+        cli_spec("claude"),
+        [
+            TurnResult(
+                stop=Stop.DONE,
+                text="one",
+                native_session_id="n",
+                usage=Usage(session_cost_usd=0.10),
+            ),
+            TurnResult(
+                stop=Stop.DONE,
+                text="two",
+                native_session_id="n",
+                usage=Usage(session_cost_usd=0.25),
+            ),
+            TurnResult(
+                stop=Stop.DONE,
+                text="three",
+                native_session_id="n",
+                usage=Usage(session_cost_usd=0.12),
+            ),
+        ],
+    )
+    router, store, _ = make_router({"claude": a})
+    setup_session(store)
+    for _ in range(3):
+        asyncio.run(router.turn("s1", "q", need_any()))
+    costs = [r[0] for r in store.conn.execute("SELECT cost_usd FROM usage ORDER BY id")]
+    assert costs == pytest.approx([0.10, 0.15, 0.12])
+    store.close()

@@ -346,3 +346,42 @@ def test_prune_sessions_removes_only_old_idle_rows(store) -> None:
     assert store.prune_sessions(1000.0) == 1
     assert store.get_session("old") is None
     assert store.get_session("new") is not None
+
+
+def test_usage_v4_migration_and_extended_accounting(tmp_path) -> None:
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE schema_versions(component TEXT PRIMARY KEY, version INTEGER)")
+    conn.execute("INSERT INTO schema_versions VALUES('router',4)")
+    conn.execute(
+        "CREATE TABLE usage(id INTEGER PRIMARY KEY, ts REAL, executor_id TEXT, "
+        "session_id TEXT, run_id TEXT, input_tokens INTEGER, output_tokens INTEGER, "
+        "cost_usd REAL, stop TEXT)"
+    )
+    conn.commit()
+    conn.close()
+    store = Store(path)
+    store.record_usage(
+        1,
+        "e",
+        "s",
+        None,
+        10,
+        2,
+        0.1,
+        "done",
+        cache_read_tokens=4,
+        cache_write_tokens=3,
+        session_cost_usd=0.1,
+        native_id="n",
+    )
+    row = store.conn.execute("SELECT * FROM usage").fetchone()
+    assert (row["cache_read_tokens"], row["cache_write_tokens"], row["native_id"]) == (4, 3, "n")
+    assert row["session_cost_usd"] == 0.1
+    assert (
+        store.conn.execute(
+            "SELECT version FROM schema_versions WHERE component='router'"
+        ).fetchone()[0]
+        == 5
+    )
+    store.close()
