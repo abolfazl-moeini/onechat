@@ -98,7 +98,8 @@ def _model_cost(data: dict) -> float | None:
     costs = []
     for model in models.values():
         if isinstance(model, dict):
-            cost = _safe_cost(model.get("costUSD", model.get("cost_usd")))
+            raw = model.get("costUSD")
+            cost = _safe_cost(model.get("cost_usd") if raw is None else raw)
             if cost is not None:
                 costs.append(cost)
     return _safe_cost(sum(costs)) if costs else _safe_cost(data.get("cost_usd"))

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import math
 import os
@@ -252,7 +253,13 @@ class UsageProbe:
             return empty, 401
         try:
             code, payload = self._fetch(url, headers)
-        except (OSError, ValueError, TimeoutError, urllib.error.URLError):
+        except (
+            OSError,
+            ValueError,
+            TimeoutError,
+            urllib.error.URLError,
+            http.client.HTTPException,
+        ):
             code, payload = 503, {}
         if code in (401, 403):
             return empty, code

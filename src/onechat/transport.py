@@ -116,14 +116,30 @@ def classify_cli_failure_text(text: str) -> ErrorKind | None:
     """Adapted from sideboard (Apache-2.0). Classify CLI failure messages in order."""
     s = text.lower()
     plugin = any(word in s for word in ("mcp", "posthog", "rmcp", "connector", "plugin"))
-    auth = any(word in s for word in ("authrequired", "authorization required", "unauthorized"))
-    if (plugin and auth) or ("rmcp" in s and any(w in s for w in ("fatal", "transport", "died"))):
-        return "plugin_mcp_auth"
-    if "invalid transport in mcp_servers" in s:
+    auth_req = any(word in s for word in ("authrequired", "authorization required"))
+    near_mcp_unauth = bool(
+        re.search(
+            r"\b(?:mcp|posthog|rmcp|connector)\b.{0,80}\b(?:unauthorized|401)\b|"
+            r"\b(?:unauthorized|401)\b.{0,80}\b(?:mcp|posthog|rmcp|connector)\b",
+            s,
+            re.DOTALL,
+        )
+    )
+    if (
+        (plugin and auth_req)
+        or near_mcp_unauth
+        or ("rmcp" in s and any(w in s for w in ("fatal", "transport", "died")))
+        or "invalid transport in mcp_servers" in s
+    ):
         return "plugin_mcp_auth"
     if re.search(r"prompt is too long|context.*(?:too long|exceed)|conversation too long", s):
         return "context_overflow"
-    if re.search(r"credit balance is too low|out of credits|insufficient.?quota|billing", s):
+    if re.search(
+        r"credit balance is too low|out of credits|insufficient.?quota|"
+        r"billing(?:_error| error| limit| issue| hard limit| suspended|"
+        r" inactive| disabled| required| past due| account| quota| cap)",
+        s,
+    ):
         return "billing_credits"
     if re.search(
         r"you've hit your|hit your (?:session|weekly|opus) limit|usage limit|resource_exhausted", s

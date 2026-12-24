@@ -117,7 +117,6 @@ class AsyncProcessRunner:
             )
         except TimeoutError:
             timed_out = True
-            await self._terminate_group(proc)
         finally:
             await self._terminate_group(proc)
             self._trees.pop(proc.pid, None)
@@ -289,7 +288,7 @@ class AsyncProcessRunner:
                 last_active[0] = time.monotonic()
             buf[:] = lines.feed(raw)[-STDERR_TAIL_BYTES:]
 
-    async def _targets(self, pid: int) -> set[int]:
+    async def _targets(self, pid: int, *, unreaped: bool = False) -> set[int]:
         if pid <= 1 or pid == os.getpgrp():
             return set()
         state = self._trees.get(pid)
@@ -298,7 +297,9 @@ class AsyncProcessRunner:
             return set()
         start, known, pids, groups = state
         if rows is None:
-            return {pid} if start is None and pid not in groups else set()
+            if unreaped or start is None:
+                return {group for group in ({pid} | known) if group > 1 and group not in groups}
+            return set()
         return collect_signal_targets(pid, rows, known, pids, groups, root_start=start)
 
     async def _terminate_untracked(self, proc: asyncio.subprocess.Process) -> None:
@@ -317,16 +318,18 @@ class AsyncProcessRunner:
         if proc.pid not in self._trees:
             await self._terminate_untracked(proc)
             return
-        targets = await self._targets(proc.pid)
+        unreaped = getattr(proc, "returncode", None) is None
+        targets = await self._targets(proc.pid, unreaped=unreaped)
         for group in targets:
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(group, signal.SIGTERM)
         if targets:
             await asyncio.sleep(0.2)
-            targets = await self._targets(proc.pid)
+            unreaped = getattr(proc, "returncode", None) is None
+            targets = await self._targets(proc.pid, unreaped=unreaped)
             for group in targets:
                 with contextlib.suppress(ProcessLookupError, PermissionError):
                     os.killpg(group, signal.SIGKILL)
-        if getattr(proc, "returncode", None) is not None:
+        if getattr(proc, "returncode", None) is None:
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(proc.wait(), timeout=1)
