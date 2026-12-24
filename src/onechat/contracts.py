@@ -200,6 +200,17 @@ class Usage(BaseModel):
     cache_read_tokens: int = Field(default=0, ge=0)
     cache_write_tokens: int = Field(default=0, ge=0)
     session_cost_usd: float | None = Field(default=None, ge=0)
+    cost_status: Literal["reported", "estimated", "unknown"] | None = None
+    provider_record_id: str | None = None
+
+
+class SpendSummary(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    total_usd: float = Field(default=0.0, ge=0)
+    unpriced_calls: int = Field(default=0, ge=0)
+    unpriced_input_tokens: int = Field(default=0, ge=0)
+    unpriced_output_tokens: int = Field(default=0, ge=0)
 
 
 class Event(BaseModel):

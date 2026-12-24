@@ -32,6 +32,12 @@ _UNIT_SECONDS = {"h": 3600.0, "m": 60.0, "s": 1.0, "ms": 0.001}
 MAX_API_TEXT_CHARS = 4 * 1024 * 1024
 
 
+def _cached_tokens(usage: object) -> int:
+    details = getattr(usage, "prompt_tokens_details", None)
+    raw = getattr(details, "cached_tokens", 0)
+    return raw if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0 else 0
+
+
 def default_openai_factory(spec: ExecutorSpec) -> object:
     # A missing key must not explode at construction: available() reports that honestly.
     # The placeholder makes any accidental call fail closed with an auth error.
@@ -225,10 +231,16 @@ class ApiExecutor:
         text_chars = 0
         input_tokens = output_tokens = 0
         cost_usd: float | None = None
+        cache_read = 0
+        record_id: str | None = None
+        finish_reason: str | None = None
         try:
             async for chunk in stream:  # type: ignore[union-attr]
                 choices = getattr(chunk, "choices", None) or []
                 if choices:
+                    fr = getattr(choices[0], "finish_reason", None)
+                    if fr:
+                        finish_reason = str(fr).lower().replace("-", "_")
                     delta_obj = getattr(choices[0], "delta", None)
                     delta = getattr(delta_obj, "content", None) if delta_obj is not None else None
                     if delta and text_chars < MAX_API_TEXT_CHARS:
@@ -242,29 +254,62 @@ class ApiExecutor:
                     input_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
                     output_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
                     cost_usd = getattr(usage, "cost", None)
+                    cache_read = _cached_tokens(usage)
+                    rid = getattr(chunk, "id", None)
+                    if rid:
+                        record_id = str(rid)
         except Exception as exc:  # noqa: BLE001 - classify with preserved text/usage (M-14)
             return self._classify_exception(
                 exc,
                 start,
                 text="".join(texts),
-                usage=self._usage(input_tokens, output_tokens, cost_usd),
+                usage=self._usage(input_tokens, output_tokens, cost_usd, cache_read, record_id),
             )
         text = "".join(texts)
+        usage_obj = self._usage(input_tokens, output_tokens, cost_usd, cache_read, record_id)
+        if finish_reason == "content_filter":
+            return TurnResult(
+                stop=Stop.ERROR,
+                text=text,
+                error="provider content_filter",
+                usage=usage_obj,
+                duration_s=_elapsed(start),
+            )
         if not text:
             return self._error(RuntimeError("empty stream: no content chunks"), start)
         return TurnResult(
             stop=Stop.DONE,
             text=text,
-            usage=self._usage(input_tokens, output_tokens, cost_usd),
+            usage=usage_obj,
             duration_s=_elapsed(start),
         )
 
-    def _usage(self, input_tokens: int, output_tokens: int, cost_usd: float | None) -> Usage:
-        if cost_usd is None and (
-            self.spec.input_cost_per_m is not None or self.spec.output_cost_per_m is not None
-        ):
-            cost_usd = self._priced_cost(input_tokens, output_tokens)
-        return Usage(input_tokens=input_tokens, output_tokens=output_tokens, cost_usd=cost_usd)
+    def _usage(
+        self,
+        input_tokens: int,
+        output_tokens: int,
+        cost_usd: float | None,
+        cache_read_tokens: int = 0,
+        provider_record_id: str | None = None,
+    ) -> Usage:
+        if cost_usd is not None:
+            cost_status = "reported"
+        elif self.spec.input_cost_per_m is not None or self.spec.output_cost_per_m is not None:
+            if cache_read_tokens > input_tokens:
+                cost_usd, cost_status = None, "unknown"
+            else:
+                cost_usd = self._priced_cost(input_tokens - cache_read_tokens, output_tokens)
+                cost_status = "estimated"
+        else:
+            cost_usd, cost_status = None, "unknown"
+        return Usage(
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cost_usd=cost_usd,
+            cache_read_tokens=cache_read_tokens,
+            cost_status=cost_status,
+            provider_record_id=provider_record_id,
+        )
 
     def _priced_cost(self, input_tokens: int, output_tokens: int) -> float:
         in_rate = self.spec.input_cost_per_m or 0.0

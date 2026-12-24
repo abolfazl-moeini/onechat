@@ -15,11 +15,12 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .contracts import CostClass, SpendSummary
 from .redact import make_secret_redactor
 
 logger = logging.getLogger("onechat.store")
 
-ROUTER_SCHEMA_VERSION = 5
+ROUTER_SCHEMA_VERSION = 6
 
 
 class LeaseLost(Exception):
@@ -112,6 +113,10 @@ class Store:
             ("cache_write_tokens", "INT"),
             ("session_cost_usd", "REAL"),
             ("native_id", "TEXT"),
+            ("cost_class", "TEXT"),
+            ("cost_status", "TEXT"),
+            ("provider_record_id", "TEXT"),
+            ("served_model", "TEXT"),
         ):
             if name not in usage_cols:
                 self._conn.execute(f"ALTER TABLE usage ADD COLUMN {name} {sql_type}")
@@ -318,26 +323,45 @@ class Store:
         cache_write_tokens: int = 0,
         session_cost_usd: float | None = None,
         native_id: str | None = None,
+        cost_class: str | None = None,
+        cost_status: str | None = None,
+        provider_record_id: str | None = None,
+        served_model: str | None = None,
     ) -> None:
-        self._exec(
-            "INSERT INTO usage(ts, executor_id, session_id, run_id, input_tokens, "
-            "output_tokens, cost_usd, stop, cache_read_tokens, cache_write_tokens, "
-            "session_cost_usd, native_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                ts,
-                executor_id,
-                session_id,
-                self._redact(run_id) if run_id else None,
-                input_tokens,
-                output_tokens,
-                cost_usd,
-                stop,
-                cache_read_tokens,
-                cache_write_tokens,
-                session_cost_usd,
-                native_id,
-            ),
-        )
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                if self._dup_usage(executor_id, native_id, provider_record_id, None):
+                    self._conn.commit()
+                    return
+                self._conn.execute(
+                    "INSERT INTO usage(ts, executor_id, session_id, run_id, input_tokens, "
+                    "output_tokens, cost_usd, stop, cache_read_tokens, cache_write_tokens, "
+                    "session_cost_usd, native_id, cost_class, cost_status, provider_record_id, "
+                    "served_model) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        ts,
+                        executor_id,
+                        session_id,
+                        self._redact(run_id) if run_id else None,
+                        input_tokens,
+                        output_tokens,
+                        cost_usd,
+                        stop,
+                        cache_read_tokens,
+                        cache_write_tokens,
+                        session_cost_usd,
+                        native_id,
+                        cost_class,
+                        cost_status,
+                        provider_record_id,
+                        served_model,
+                    ),
+                )
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
 
     def previous_session_cost(
         self, session_id: str, executor_id: str, native_id: str
@@ -401,21 +425,108 @@ class Store:
         cache_write_tokens: int = 0,
         session_cost_usd: float | None = None,
         native_id: str | None = None,
+        cost_class: str | None = None,
+        cost_status: str | None = None,
+        provider_record_id: str | None = None,
+        served_model: str | None = None,
     ) -> None:
-        self._exec(
-            "UPDATE usage SET input_tokens=?, output_tokens=?, cost_usd=?, stop=?, "
-            "cache_read_tokens=?, cache_write_tokens=?, session_cost_usd=?, native_id=? WHERE id=?",
-            (
-                input_tokens,
-                output_tokens,
-                cost_usd,
-                stop,
-                cache_read_tokens,
-                cache_write_tokens,
-                session_cost_usd,
-                native_id,
-                usage_id,
-            ),
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                erow = self._conn.execute(
+                    "SELECT executor_id FROM usage WHERE id=?", (usage_id,)
+                ).fetchone()
+                if self._dup_usage(
+                    erow["executor_id"] if erow else None, native_id, provider_record_id, usage_id
+                ):
+                    self._conn.execute(
+                        "UPDATE usage SET input_tokens=0, output_tokens=0, cost_usd=0.0, "
+                        "cost_status='duplicate', stop=? WHERE id=?",
+                        (stop, usage_id),
+                    )
+                    self._conn.commit()
+                    return
+                self._conn.execute(
+                    "UPDATE usage SET input_tokens=?, output_tokens=?, cost_usd=?, stop=?, "
+                    "cache_read_tokens=?, cache_write_tokens=?, session_cost_usd=?, native_id=?, "
+                    "cost_class=?, cost_status=?, provider_record_id=?, served_model=? WHERE id=?",
+                    (
+                        input_tokens,
+                        output_tokens,
+                        cost_usd,
+                        stop,
+                        cache_read_tokens,
+                        cache_write_tokens,
+                        session_cost_usd,
+                        native_id,
+                        cost_class,
+                        cost_status,
+                        provider_record_id,
+                        served_model,
+                        usage_id,
+                    ),
+                )
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+
+    def _dup_usage(
+        self,
+        executor_id: str | None,
+        native_id: str | None,
+        provider_record_id: str | None,
+        usage_id: int | None,
+    ) -> bool:
+        if not provider_record_id:
+            return False
+        sql = (
+            "SELECT 1 FROM usage WHERE executor_id=? AND native_id IS ? "
+            "AND provider_record_id=? AND stop != 'reserved'"
+        )
+        params: list[Any] = [executor_id, native_id, provider_record_id]
+        if usage_id is not None:
+            sql += " AND id != ?"
+            params.append(usage_id)
+        return self._conn.execute(sql, params).fetchone() is not None
+
+    def spend_summary(
+        self,
+        since_ts: float,
+        run_id: str | None = None,
+        cost_classes: set[CostClass] | set[str] | None = None,
+    ) -> SpendSummary:
+        where = ["ts >= ?", "stop != 'reserved'"]
+        params: list[Any] = [since_ts]
+        if run_id is not None:
+            where.append("run_id = ?")
+            params.append(run_id)
+        if cost_classes is not None:
+            vals = [c.value if isinstance(c, CostClass) else str(c) for c in cost_classes]
+            if not vals:
+                return SpendSummary()
+            where.append(f"cost_class IN ({','.join('?' for _ in vals)})")
+            params.extend(vals)
+        cond = " AND ".join(where)
+        unpriced = (
+            "cost_status = 'unknown' OR (cost_usd IS NULL AND "
+            "(cost_status IS NULL OR cost_status != 'reported') AND "
+            "(input_tokens > 0 OR output_tokens > 0))"
+        )
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT COALESCE(SUM(cost_usd),0) AS total FROM usage WHERE {cond}", params
+            ).fetchone()
+            urow = self._conn.execute(
+                f"SELECT COUNT(*) AS calls, COALESCE(SUM(input_tokens),0) AS it, "
+                f"COALESCE(SUM(output_tokens),0) AS ot FROM usage WHERE {cond} AND ({unpriced})",
+                params,
+            ).fetchone()
+        return SpendSummary(
+            total_usd=float(row["total"]),
+            unpriced_calls=int(urow["calls"]),
+            unpriced_input_tokens=int(urow["it"]),
+            unpriced_output_tokens=int(urow["ot"]),
         )
 
     def release_usage(self, usage_id: int) -> None:

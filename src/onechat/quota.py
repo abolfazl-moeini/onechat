@@ -227,6 +227,10 @@ class QuotaBook:
                 cache_write_tokens=result.usage.cache_write_tokens,
                 session_cost_usd=result.usage.session_cost_usd,
                 native_id=result.native_session_id,
+                cost_class=spec.cost.value,
+                cost_status=result.usage.cost_status,
+                provider_record_id=result.usage.provider_record_id,
+                served_model=getattr(result, "served_model", None),
             )
         else:
             self._store.record_usage(
@@ -242,6 +246,10 @@ class QuotaBook:
                 cache_write_tokens=result.usage.cache_write_tokens,
                 session_cost_usd=result.usage.session_cost_usd,
                 native_id=result.native_session_id,
+                cost_class=spec.cost.value,
+                cost_status=result.usage.cost_status,
+                provider_record_id=result.usage.provider_record_id,
+                served_model=getattr(result, "served_model", None),
             )
         if result.stop == Stop.DONE:
             if started_at is None:
