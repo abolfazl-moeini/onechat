@@ -18,6 +18,7 @@ from pathlib import Path
 
 from ..config import CliProfile
 from ..contracts import ExecutorSpec, OnEvent, Stop, TurnRequest, TurnResult
+from ..model_match import sanitize_served_model, served_model_reason
 from ..quota import parse_retry_after
 from ..redact import make_diagnostic_redactor, make_redactor, make_secret_redactor
 from ..selector import is_high_effort_benchmark
@@ -245,7 +246,16 @@ class CliExecutor:
             )
             parsed = stream.finalize()
             parsed = parsed.model_copy(update={"text": self._redact(parsed.text)})
-            return self._classify(proc, parsed, _elapsed(start))
+            result = self._classify(proc, parsed, _elapsed(start))
+            served = sanitize_served_model(getattr(parsed, "model", None))
+            return result.model_copy(
+                update={
+                    "served_model": served,
+                    "served_model_reason": served_model_reason(
+                        served, had_model_call=self._had_call(parsed, result)
+                    ),
+                }
+            )
         except Exception as exc:  # noqa: BLE001 - boundary: backend problems are values
             stop = Stop.TIMEOUT if isinstance(exc, TimeoutError) else Stop.ERROR
             return TurnResult(
@@ -253,6 +263,18 @@ class CliExecutor:
                 error=self._diagnostic(f"{type(exc).__name__}: {exc}"),
                 duration_s=_elapsed(start),
             )
+
+    @staticmethod
+    def _had_call(parsed, result: TurnResult) -> bool | None:
+        if (
+            parsed.text
+            or parsed.usage.output_tokens > 0
+            or any(e.kind == "tool" for e in parsed.events)
+        ):
+            return True
+        if result.error_kind in ("pre_send_transient", "structural_local"):
+            return False
+        return None
 
     def _line_sink(self, stream: StreamParser, on_event: OnEvent | None) -> callable:  # type: ignore[annotation]
         def sink(line: str) -> None:

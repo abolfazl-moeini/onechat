@@ -13,6 +13,7 @@ from .contracts import (
     Usage,
 )
 from .executors.process import AsyncProcessRunner, ProcessRunner, ProcResult
+from .model_match import is_same_model
 from .redact import redact
 from .router import NoExecutorAvailable, Reply, Router, SessionBusy
 from .sdk import AsfClient, OneChatClient, Session
@@ -36,11 +37,13 @@ __all__ = [
     "Router",
     "Session",
     "SessionBusy",
+    "SpendSummary",
     "Stop",
     "Store",
     "Tier",
     "TurnRequest",
     "TurnResult",
     "Usage",
+    "is_same_model",
     "redact",
 ]

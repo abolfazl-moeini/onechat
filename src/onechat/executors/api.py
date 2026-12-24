@@ -23,6 +23,7 @@ from datetime import UTC, datetime
 import openai
 
 from ..contracts import Event, ExecutorSpec, OnEvent, Stop, TurnRequest, TurnResult, Usage
+from ..model_match import sanitize_served_model, served_model_reason
 from ..quota import parse_retry_after
 from ..redact import make_diagnostic_redactor
 from ..transport import classify_transport_error
@@ -30,6 +31,27 @@ from ..transport import classify_transport_error
 _GROQ_DURATION_RE = re.compile(r"(\d+(?:\.\d+)?)(h|ms|m|s)")  # longest unit first: ms before m
 _UNIT_SECONDS = {"h": 3600.0, "m": 60.0, "s": 1.0, "ms": 0.001}
 MAX_API_TEXT_CHARS = 4 * 1024 * 1024
+
+
+def _stamp_served(result: TurnResult, served: str | None, had: bool | None) -> TurnResult:
+    return result.model_copy(
+        update={
+            "served_model": served,
+            "served_model_reason": served_model_reason(served, had_model_call=had),
+        }
+    )
+
+
+def _exc_had_call(exc: Exception, result: TurnResult) -> bool | None:
+    if result.text or result.usage.output_tokens > 0:
+        return True
+    if result.error_kind == "pre_send_transient" or isinstance(exc, openai.APIConnectionError):
+        return False
+    return None
+
+
+def text_acc(texts: list[str]) -> str:
+    return "".join(texts)
 
 
 def _cached_tokens(usage: object) -> int:
@@ -151,7 +173,8 @@ class ApiExecutor:
                 stream = await self._create_with_fallback(req)
                 return await self._consume(stream, on_event, start, req)
         except Exception as exc:  # noqa: BLE001 - Plan 02 §2: run() never raises
-            return self._classify_exception(exc, start)
+            result = self._classify_exception(exc, start)
+            return _stamp_served(result, None, _exc_had_call(exc, result))
 
     def _classify_exception(
         self,
@@ -231,11 +254,14 @@ class ApiExecutor:
         text_chars = 0
         input_tokens = output_tokens = 0
         cost_usd: float | None = None
+        served: str | None = None
         cache_read = 0
         record_id: str | None = None
         finish_reason: str | None = None
         try:
             async for chunk in stream:  # type: ignore[union-attr]
+                if served is None:
+                    served = sanitize_served_model(getattr(chunk, "model", None))
                 choices = getattr(chunk, "choices", None) or []
                 if choices:
                     fr = getattr(choices[0], "finish_reason", None)
@@ -259,12 +285,14 @@ class ApiExecutor:
                     if rid:
                         record_id = str(rid)
         except Exception as exc:  # noqa: BLE001 - classify with preserved text/usage (M-14)
-            return self._classify_exception(
+            err_res = self._classify_exception(
                 exc,
                 start,
                 text="".join(texts),
                 usage=self._usage(input_tokens, output_tokens, cost_usd, cache_read, record_id),
             )
+            had = True if (any(texts) or output_tokens > 0) else _exc_had_call(exc, err_res)
+            return _stamp_served(err_res, served, had)
         text = "".join(texts)
         usage_obj = self._usage(input_tokens, output_tokens, cost_usd, cache_read, record_id)
         if finish_reason == "content_filter":
@@ -276,12 +304,20 @@ class ApiExecutor:
                 duration_s=_elapsed(start),
             )
         if not text:
-            return self._error(RuntimeError("empty stream: no content chunks"), start)
-        return TurnResult(
-            stop=Stop.DONE,
-            text=text,
-            usage=usage_obj,
-            duration_s=_elapsed(start),
+            return _stamp_served(
+                self._error(RuntimeError("empty stream: no content chunks"), start),
+                served,
+                True,
+            )
+        return _stamp_served(
+            TurnResult(
+                stop=Stop.DONE,
+                text=text,
+                usage=usage_obj,
+                duration_s=_elapsed(start),
+            ),
+            served,
+            True,
         )
 
     def _usage(

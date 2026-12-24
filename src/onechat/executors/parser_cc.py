@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 
 from ..contracts import Event, Usage
+from ..model_match import sanitize_served_model
 from .parser_formats import Parsed, _cc_usage, _dict_or, _safe_int, _safe_json, _tool_target
 
 
@@ -41,6 +42,7 @@ class CCFamily:
         self.session_id: str | None = None
         self.usage = Usage()
         self.error: str | None = None
+        self.model: str | None = None
 
     def feed(self, line: str) -> list[Event]:
         data = _safe_json(line)
@@ -58,6 +60,10 @@ class CCFamily:
         parent_init = kind != "system" or data.get("subtype") == "init"
         if session and self.session_id is None and parent_init:
             self.session_id = str(session)
+        if kind == "system" and data.get("subtype") == "init":
+            m = sanitize_served_model(data.get("model"))
+            if m:
+                self.model = m
         if kind == "assistant":
             self._assistant(data)
         elif kind == "result":
@@ -155,6 +161,7 @@ class CCFamily:
             session_id=self.session_id,
             usage=self.usage,
             error=self.error,
+            model=self.model,
             events=self.events,
         )
         if out.text == "" and out.error is None and not any(e.kind == "tool" for e in out.events):

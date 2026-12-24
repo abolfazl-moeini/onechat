@@ -458,6 +458,9 @@ class Router:
             session_id=session_id,
             native_session_id=native_sid,
             continuity_mode=continuity_mode,
+            served_model=result.served_model,
+            served_model_reason=result.served_model_reason,
+            family=spec.family,
         )
 
     async def _safe_compact(

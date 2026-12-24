@@ -242,6 +242,8 @@ class TurnResult(BaseModel):
     error_kind: ErrorKind | None = None
     transport_hint: str | None = None
     duration_s: float = Field(default=0.0, ge=0)
+    served_model: str | None = None
+    served_model_reason: Literal["no_model_call", "not_reported", "unconfirmed"] | None = None
 
 
 OnEvent = Callable[[Event], None]
@@ -264,6 +266,9 @@ class Reply(BaseModel):
     session_id: str = ""
     native_session_id: str | None = None
     continuity_mode: Literal["fresh", "native_resume", "handoff"] = "fresh"
+    served_model: str | None = None
+    served_model_reason: Literal["no_model_call", "not_reported", "unconfirmed"] | None = None
+    family: str = ""
 
 
 class NoExecutorAvailable(Exception):
