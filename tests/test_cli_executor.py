@@ -1146,3 +1146,35 @@ def test_child_env_inheritance_scrubs_injection_and_deduplicates_proxy(monkeypat
     assert not {"LD_PRELOAD", "NODE_OPTIONS", "GIT_DIR", "https_proxy"} & env.keys()
     assert env["HTTPS_PROXY"] == "configured"
     assert "127.0.0.1" in env["NO_PROXY"]
+
+
+def test_agy_resource_exhausted_is_quota() -> None:
+    import yaml
+
+    path = Path(__file__).resolve().parents[1] / "src/onechat/profiles/agy.yaml"
+    profile = CliProfile(**yaml.safe_load(path.read_text()))
+    runner = FakeProcessRunner(lines=[], stderr_tail="RESOURCE_EXHAUSTED: PerDay", exit_code=1)
+    result = asyncio.run(executor(runner, profile=profile).run(_req()))
+    assert result.stop == Stop.QUOTA
+
+
+def test_claude_event_reset_takes_precedence(monkeypatch) -> None:
+    from datetime import UTC, datetime
+
+    import onechat.executors.cli as cli_module
+
+    monkeypatch.setattr(cli_module, "_utc_now", lambda: datetime.fromtimestamp(1893456000, UTC))
+    lines = [
+        json.dumps(
+            {
+                "type": "rate_limit_event",
+                "rate_limit_info": {"status": "rejected", "resetsAt": 1893456005000},
+            }
+        ),
+        json.dumps(
+            {"type": "result", "subtype": "error", "result": "rate limit exceeded, retry after 1s"}
+        ),
+    ]
+    runner = FakeProcessRunner(lines=lines, exit_code=1)
+    result = asyncio.run(executor(runner).run(_req()))
+    assert result.retry_after_s == 5

@@ -768,3 +768,23 @@ def test_billing_cools_even_sole_executor_without_strikes(tmp_path) -> None:
     assert cd["reason"] == "billing" and cd["strikes"] == 0
     assert cd["until_ts"] == clock[0] + 7200
     store.close()
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("try again at 7:10pm (America/Los_Angeles)", 18 * 3600 + 10 * 60),
+        ("Claude AI usage limit reached|1893456000", 60),
+        ('"retryDelay": "45s"', 45),
+        ('"retryDelay": "2500ms"', 3),
+        ("try again at Oct 9th, 2026 11:19 PM", 19 * 60),
+        ("request 1893456000 bytes", None),
+    ],
+)
+def test_parse_retry_after_new_formats(text: str, expected: int | None) -> None:
+    now = datetime(2026, 10, 9, 23, 0, tzinfo=UTC)
+    if "limit reached|" in text:
+        now = datetime.fromtimestamp(1893455940, UTC)
+    if "Los_Angeles" in text:
+        now = datetime(2026, 10, 9, 8, 0, tzinfo=UTC)
+    assert parse_retry_after(text, now) == expected

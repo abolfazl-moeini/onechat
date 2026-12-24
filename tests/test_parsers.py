@@ -639,3 +639,16 @@ def test_cc_parser_extracts_served_model_from_system_init() -> None:
     ]
     parsed = parse("claude_stream_json", lines)
     assert parsed.model == "claude-served-9"
+
+
+def test_cc_parser_extracts_rejected_rate_limit_event_ignores_allowed() -> None:
+    def event(status):
+        return json.dumps(
+            {
+                "type": "rate_limit_event",
+                "rate_limit_info": {"status": status, "resetsAt": "1893456000000"},
+            }
+        )
+
+    assert parse("claude_stream_json", [event("rejected")]).quota_reset_at == 1893456000
+    assert parse("claude_stream_json", [event("allowed")]).quota_reset_at is None
