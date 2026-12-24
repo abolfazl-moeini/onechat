@@ -119,3 +119,12 @@ def test_unknown_executor_fields_are_rejected() -> None:
 def test_api_executor_rejects_reasoning_effort() -> None:
     with pytest.raises(ValidationError, match="reasoning_effort"):
         ExecutorSpec(**api_spec(reasoning_effort="high"))
+
+
+def test_spend_summary_model_and_usage_cost_fields() -> None:
+    from onechat.contracts import SpendSummary, Usage
+
+    s = SpendSummary()
+    assert s.total_usd == 0.0 and s.unpriced_calls == 0
+    u = Usage(cost_status="reported", provider_record_id="r-1")
+    assert u.cost_status == "reported" and u.provider_record_id == "r-1"

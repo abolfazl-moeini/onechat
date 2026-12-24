@@ -712,3 +712,60 @@ def test_evicted_connection_error_clients_close_promptly_and_timeouts_keep_clien
     assert len(clients) == 2 and all(c.closed for c in clients)
     assert all(c.closed for c in timeout_clients)
     assert kept_same_client and active is timeout_clients[0]
+
+
+def _rich_chunk(text: str = "OK", usage=None, finish_reason=None, model=None, chunk_id=None):
+    choice = SimpleNamespace(
+        delta=SimpleNamespace(content=text) if text else SimpleNamespace(content=""),
+        finish_reason=finish_reason,
+    )
+    return SimpleNamespace(choices=[choice], usage=usage, id=chunk_id, model=model)
+
+
+def test_api_executor_cost_status_reported_zero_vs_unknown() -> None:
+    u_reported = SimpleNamespace(prompt_tokens=10, completion_tokens=2, cost=0.0)
+    exe1 = ApiExecutor(spec(), client_factory=lambda s: FakeOpenAI([_rich_chunk("OK", u_reported)]))
+    r1 = asyncio.run(exe1.run(req()))
+    assert r1.usage.cost_status == "reported" and r1.usage.cost_usd == 0.0
+
+    u_plain = SimpleNamespace(prompt_tokens=10, completion_tokens=2)
+    exe2 = ApiExecutor(spec(), client_factory=lambda s: FakeOpenAI([_rich_chunk("OK", u_plain)]))
+    r2 = asyncio.run(exe2.run(req()))
+    assert r2.usage.cost_usd is None and r2.usage.cost_status == "unknown"
+
+
+def test_api_executor_cached_tokens_netting_and_overflow_guard() -> None:
+    import pytest
+
+    u_ok = SimpleNamespace(
+        prompt_tokens=100,
+        completion_tokens=0,
+        prompt_tokens_details=SimpleNamespace(cached_tokens=40),
+    )
+    exe1 = ApiExecutor(
+        spec(input_cost_per_m=1.0), client_factory=lambda s: FakeOpenAI([_rich_chunk("OK", u_ok)])
+    )
+    r1 = asyncio.run(exe1.run(req()))
+    assert r1.usage.cache_read_tokens == 40
+    assert r1.usage.cost_status == "estimated"
+    assert r1.usage.cost_usd == pytest.approx(60 / 1e6 * 1.0)
+
+    u_bad = SimpleNamespace(
+        prompt_tokens=100,
+        completion_tokens=0,
+        prompt_tokens_details=SimpleNamespace(cached_tokens=150),
+    )
+    exe2 = ApiExecutor(
+        spec(input_cost_per_m=1.0),
+        client_factory=lambda s: FakeOpenAI([_rich_chunk("OK", u_bad)]),
+    )
+    r2 = asyncio.run(exe2.run(req()))
+    assert r2.usage.cost_usd is None and r2.usage.cost_status == "unknown"
+
+
+def test_api_executor_content_filter_returns_error() -> None:
+    chunks = [_rich_chunk("", None, finish_reason="content_filter")]
+    exe = ApiExecutor(spec(), client_factory=lambda s: FakeOpenAI(chunks))
+    result = asyncio.run(exe.run(req()))
+    assert result.stop == Stop.ERROR
+    assert "content_filter" in (result.error or "")

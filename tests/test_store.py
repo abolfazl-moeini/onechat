@@ -385,3 +385,99 @@ def test_usage_v4_migration_and_extended_accounting(tmp_path) -> None:
         == 5
     )
     store.close()
+
+
+def test_spend_summary_filters_by_cost_class_and_excludes_reserved(store) -> None:
+    from onechat.contracts import CostClass
+
+    store.record_usage(
+        100.0,
+        "sub",
+        "s",
+        None,
+        10,
+        5,
+        0.50,
+        "done",
+        cost_class=CostClass.SUBSCRIPTION.value,
+        cost_status="reported",
+    )
+    store.record_usage(
+        100.0,
+        "paid",
+        "s",
+        None,
+        10,
+        5,
+        0.10,
+        "done",
+        cost_class=CostClass.PAID.value,
+        cost_status="reported",
+    )
+    store.reserve_usage(100.0, "paid", "s", None)
+    summary = store.spend_summary(0.0, cost_classes={CostClass.PAID})
+    assert abs(summary.total_usd - 0.10) < 1e-9
+    assert summary.unpriced_calls == 0
+
+
+def test_spend_summary_counts_unpriced_paid_calls(store) -> None:
+    store.record_usage(
+        100.0,
+        "paid",
+        "s",
+        None,
+        500,
+        100,
+        None,
+        "done",
+        cost_class="paid",
+        cost_status="unknown",
+    )
+    summary = store.spend_summary(0.0, cost_classes={"paid"})
+    assert summary.unpriced_calls == 1
+    assert summary.unpriced_input_tokens == 500
+    assert summary.unpriced_output_tokens == 100
+
+
+def test_usage_dedup_by_provider_record_id(store) -> None:
+    store.record_usage(
+        100.0,
+        "e",
+        "s",
+        None,
+        100,
+        20,
+        0.25,
+        "done",
+        native_id="n1",
+        provider_record_id="rec-1",
+        cost_status="reported",
+    )
+    store.record_usage(
+        101.0,
+        "e",
+        "s",
+        None,
+        100,
+        20,
+        0.25,
+        "done",
+        native_id="n1",
+        provider_record_id="rec-1",
+        cost_status="reported",
+    )
+    uid = store.reserve_usage(102.0, "e", "s", None)
+    store.finalize_usage(
+        uid,
+        100,
+        20,
+        0.25,
+        "done",
+        native_id="n1",
+        provider_record_id="rec-1",
+        cost_status="reported",
+    )
+    summary = store.spend_summary(0.0)
+    assert abs(summary.total_usd - 0.25) < 1e-9
+    row = store.conn.execute("SELECT SUM(input_tokens) AS s FROM usage").fetchone()
+    assert row["s"] == 100
