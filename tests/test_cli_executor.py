@@ -1135,3 +1135,14 @@ def test_stderr_quota_not_overridden_by_stdout_context_or_billing_text() -> None
     )
     res2 = asyncio.run(executor(r2, profile=profile).run(_req()))
     assert res2.stop == Stop.QUOTA
+
+
+def test_child_env_inheritance_scrubs_injection_and_deduplicates_proxy(monkeypatch) -> None:
+    from onechat.executors.cli import _child_env
+
+    for key in ("LD_PRELOAD", "NODE_OPTIONS", "GIT_DIR", "https_proxy"):
+        monkeypatch.setenv(key, "inherited")
+    env = _child_env(spec(inherit_env=True, env={"HTTPS_PROXY": "configured"}))
+    assert not {"LD_PRELOAD", "NODE_OPTIONS", "GIT_DIR", "https_proxy"} & env.keys()
+    assert env["HTTPS_PROXY"] == "configured"
+    assert "127.0.0.1" in env["NO_PROXY"]

@@ -153,10 +153,10 @@ def test_probe_handles_http_client_exception_as_unavailable(tmp_path) -> None:
 def test_probe_handles_malformed_json_shapes_without_raising(tmp_path) -> None:
     from onechat.usage_probe import UsageProbe, parse_codex_usage
 
-    assert parse_codex_usage({"additional_rate_limits": 123}, now=1.0).status == "live"
+    assert parse_codex_usage({"additional_rate_limits": 123}, now=1.0).status == "unavailable"
     (tmp_path / "auth.json").write_text(json.dumps({"tokens": {"access_token": "tok"}}))
     probe = UsageProbe(fetch=lambda *_: (200, {"additional_rate_limits": 123}), clock=lambda: 100.0)
-    assert probe.codex(tmp_path).status == "live"
+    assert probe.codex(tmp_path).status == "unavailable"
 
 
 def test_probe_does_not_leak_global_env_token_across_profiles_by_default(
@@ -264,3 +264,80 @@ def test_probe_handles_non_mapping_payload_from_fetch(tmp_path) -> None:
     probe = UsageProbe(fetch=lambda *_: (200, ["unexpected", "list"]), clock=lambda: 100.0)  # type: ignore[arg-type]
     snap = probe.codex(tmp_path)
     assert snap.status == "unavailable"
+
+
+def test_empty_200_usage_is_unavailable_and_preserves_last_good(tmp_path) -> None:
+    from onechat.usage_probe import UsageProbe, parse_claude_usage, parse_codex_usage
+
+    assert parse_codex_usage({}, now=1000).status == "unavailable"
+    assert parse_claude_usage({}, now=1000).status == "unavailable"
+    (tmp_path / ".credentials.json").write_text(
+        json.dumps({"claudeAiOauth": {"accessToken": "token"}})
+    )
+    responses = iter([(200, {"five_hour": {"utilization": 20}}), (200, {})])
+    probe = UsageProbe(fetch=lambda *_: next(responses), clock=lambda: 1000)
+    first = probe.claude(tmp_path)
+    assert probe.claude(tmp_path, force=True) == first
+
+
+def test_unauth_backoff_ladder_and_token_change(tmp_path) -> None:
+    from onechat.usage_probe import UsageProbe
+
+    auth = tmp_path / "auth.json"
+    auth.write_text(json.dumps({"tokens": {"access_token": "a"}}))
+    now = [1000.0]
+    calls = []
+
+    def fetch(*_):
+        calls.append(1)
+        return 401, {}
+
+    probe = UsageProbe(fetch=fetch, clock=lambda: now[0])
+    for _ in range(3):
+        assert probe.codex(tmp_path, force=True).status == "token_expired"
+    assert len(calls) == 1
+    now[0] += 1860
+    probe.codex(tmp_path, force=True)
+    assert len(calls) == 2
+    now[0] += 3600 - 1
+    probe.codex(tmp_path, force=True)
+    assert len(calls) == 2
+    auth.write_text(json.dumps({"tokens": {"access_token": "b"}}))
+    probe.codex(tmp_path)
+    assert len(calls) == 3
+
+
+def test_stale_unauthorized_probe_cannot_poison_cleared_cache(tmp_path) -> None:
+    from onechat.usage_probe import UsageProbe
+
+    (tmp_path / "auth.json").write_text(json.dumps({"tokens": {"access_token": "token"}}))
+    entered, release = Event(), Event()
+    calls = []
+
+    def fetch(*_):
+        calls.append(1)
+        if len(calls) == 1:
+            entered.set()
+            release.wait(3)
+            return 401, {}
+        return 200, {"rate_limit": {"primary_window": {"used_percent": 10}}}
+
+    probe = UsageProbe(fetch=fetch, clock=lambda: 1000)
+    with ThreadPoolExecutor(1) as pool:
+        result = pool.submit(probe.codex, tmp_path)
+        assert entered.wait(3)
+        probe.clear_auth_backoff()
+        release.set()
+        result.result()
+    assert probe.codex(tmp_path).status == "live"
+    assert len(calls) == 2
+
+
+def test_api_key_account_skips_oauth_probe(tmp_path, monkeypatch) -> None:
+    from onechat.usage_probe import UsageProbe
+
+    (tmp_path / "auth.json").write_text(json.dumps({"OPENAI_API_KEY": "key"}))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "key")
+    probe = UsageProbe(fetch=lambda *_: (_ for _ in ()).throw(AssertionError("unexpected fetch")))
+    assert probe.codex(tmp_path).status == "unavailable"
+    assert probe.claude(tmp_path).status == "unavailable"
