@@ -34,6 +34,7 @@ class Parsed(BaseModel):
     usage: Usage = Field(default_factory=Usage)
     error: str | None = None
     model: str | None = None
+    quota_reset_at: float | None = None
     events: list[Event] = Field(default_factory=list)
 
 

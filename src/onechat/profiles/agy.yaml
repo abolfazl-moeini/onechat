@@ -8,5 +8,5 @@ auto:   []
 unsafe_auto: ["--dangerously-skip-permissions", "--mode", "accept-edits"]
 prompt_via: argv
 parser: agy_stream_json
-quota_patterns: ["usage limit", "http 429", "rate limit", "quota"]
+quota_patterns: ["usage limit", "http 429", "rate limit", "quota", "resource_exhausted"]
 auth_patterns:  ["Eligibility check failed", "/login", "401 unauthorized", "unauthorized"]

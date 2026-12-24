@@ -7,6 +7,7 @@ yet — compat.md §1 marks gemini turn-level shapes unverified).
 
 from __future__ import annotations
 
+import math
 import re
 
 from ..contracts import Event, Usage
@@ -33,6 +34,18 @@ def _short_failure(text: str) -> bool:
     return bool(text and len(text) <= 300 and "\n" not in text and _SHORT_FAILURE.search(text))
 
 
+def _reset_timestamp(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        stamp = float(value)
+    except (ValueError, OverflowError):
+        return None
+    if not math.isfinite(stamp) or stamp < 0:
+        return None
+    return stamp / 1000 if stamp > 1e11 else stamp
+
+
 class CCFamily:
     """claude-code-like result family: claude, qwen, gemini (+ gemini-native extras)."""
 
@@ -43,6 +56,7 @@ class CCFamily:
         self.usage = Usage()
         self.error: str | None = None
         self.model: str | None = None
+        self.quota_reset_at: float | None = None
 
     def feed(self, line: str) -> list[Event]:
         data = _safe_json(line)
@@ -66,6 +80,12 @@ class CCFamily:
                 self.model = m
         if kind == "assistant":
             self._assistant(data)
+        elif kind == "rate_limit_event":
+            info = _dict_or(data.get("rate_limit_info"))
+            if str(info.get("status") or "").lower() == "rejected":
+                self.quota_reset_at = _reset_timestamp(
+                    info.get("resetsAt") or info.get("resets_at")
+                )
         elif kind == "result":
             self._result(data)
         elif kind == "message":  # gemini-native stream shape
@@ -162,6 +182,7 @@ class CCFamily:
             usage=self.usage,
             error=self.error,
             model=self.model,
+            quota_reset_at=self.quota_reset_at,
             events=self.events,
         )
         if out.text == "" and out.error is None and not any(e.kind == "tool" for e in out.events):

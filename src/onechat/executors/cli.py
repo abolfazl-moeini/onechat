@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import re
 import shutil
@@ -19,7 +20,7 @@ from pathlib import Path
 from ..config import CliProfile
 from ..contracts import ExecutorSpec, OnEvent, Stop, TurnRequest, TurnResult
 from ..model_match import sanitize_served_model, served_model_reason
-from ..quota import parse_retry_after
+from ..quota import MAX_RETRY_AFTER_S, parse_retry_after
 from ..redact import make_diagnostic_redactor, make_redactor, make_secret_redactor
 from ..selector import is_high_effort_benchmark
 from ..transport import ErrorKind, classify_cli_failure_text, classify_transport_error
@@ -384,13 +385,21 @@ class CliExecutor:
                 return kind
         return None
 
-    def _quota_result(self, error_text: str, retry_text: str, base: dict) -> TurnResult:
+    def _quota_result(
+        self, error_text: str, retry_text: str, base: dict, reset_at: float | None = None
+    ) -> TurnResult:
+        now = _utc_now()
+        if reset_at is not None:
+            delay = min(MAX_RETRY_AFTER_S, max(0, math.ceil(reset_at - now.timestamp())))
+        else:
+            delay = parse_retry_after(retry_text, now)
+            if delay is None:
+                delay = parse_retry_after(error_text, now)
         return TurnResult(
             stop=Stop.QUOTA,
             error_kind="session_quota",
             error=self._diagnostic(error_text),
-            retry_after_s=parse_retry_after(retry_text, _utc_now())
-            or parse_retry_after(error_text, _utc_now()),
+            retry_after_s=delay,
             **base,
         )
 
@@ -411,7 +420,7 @@ class CliExecutor:
                 stop=Stop.ERROR, error_kind=diag_kind, error=self._diagnostic(error_text), **base
             )
         if diag_kind == "session_quota":
-            return self._quota_result(error_text, diagnostic, base)
+            return self._quota_result(error_text, diagnostic, base, parsed.quota_reset_at)
         diag_lower = diagnostic.lower()
         if any(p.lower() in diag_lower for p in self.profile.auth_patterns):
             return TurnResult(
@@ -421,7 +430,7 @@ class CliExecutor:
             _QUOTA_RE.search(diag_lower)
         )
         if diag_quota:
-            return self._quota_result(error_text, diagnostic, base)
+            return self._quota_result(error_text, diagnostic, base, parsed.quota_reset_at)
         return None
 
     def _classify_failure(self, proc: ProcResult, parsed, duration: float) -> TurnResult:
@@ -451,7 +460,7 @@ class CliExecutor:
             or bool(_QUOTA_RE.search(lowered))
         )
         if is_quota:
-            return self._quota_result(error_text, error_text, base)
+            return self._quota_result(error_text, error_text, base, parsed.quota_reset_at)
         if any(p.lower() in lowered for p in self.profile.auth_patterns):
             return TurnResult(
                 stop=Stop.AUTH, error_kind="other", error=self._diagnostic(error_text), **base

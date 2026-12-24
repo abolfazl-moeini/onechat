@@ -9,6 +9,7 @@ cools it, because retrying immediately cannot help.
 
 from __future__ import annotations
 
+import calendar
 import math
 import re
 from collections.abc import Callable
@@ -41,11 +42,30 @@ _UNIT_SECONDS = {
     "ms": 0.001,
 }
 _LOCAL_RESET = re.compile(
-    r"\bresets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?"
+    r"\b(?:resets?|try again at|available again at)\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?"
     r"(?![\w:])(?:\s*\(([^)]+)\))?",
     re.I,
 )
-_KEYWORDS = ("try again", "retry", "resets", "usage limit", "rate limit", "quota", "wait")
+_EPOCH_PIPE_RE = re.compile(r"usage limit reached\|(\d{9,13})\b", re.I)
+_RETRY_DELAY_RE = re.compile(
+    r"""retry[_ ]?(?:delay|after)["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)\s*(ms|s)?\b""", re.I
+)
+_NAMED_DATE_RE = re.compile(
+    r"\b(?:resets?(?: at)?|try again at|available again at)\s+"
+    r"([A-Za-z]{3})\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(\d{4}))?"
+    r"[,]?\s+(\d{1,2}):(\d{2})\s*(am|pm)(?:\s*\(([^)]+)\))?",
+    re.I,
+)
+_KEYWORDS = (
+    "try again",
+    "retry",
+    "resets",
+    "usage limit",
+    "rate limit",
+    "quota",
+    "wait",
+    "available again",
+)
 MAX_RETRY_AFTER_S = 30 * 86400
 
 
@@ -53,6 +73,7 @@ def parse_retry_after(text: str, now: datetime) -> int | None:
     """Extract a retry delay from quota error text. Returns seconds, or None (T10:
     durations are anchored to a retry/wait phrase, so window specs like '1000/1h'
     are never mistaken for delays; invalid absolute stamps never raise)."""
+    now = now if now.tzinfo else now.replace(tzinfo=UTC)
     lowered = text.lower()
     if not any(marker in lowered for marker in _KEYWORDS):
         return None
@@ -61,8 +82,46 @@ def parse_retry_after(text: str, now: datetime) -> int | None:
         reset = _parse_iso(absolute.group(1))
         if reset is not None:
             return min(max(int((reset - now).total_seconds()), 0), MAX_RETRY_AFTER_S)
+    special = _structured_delay(text, now)
+    if special is not None:
+        return special
     relative = _relative_from_phrase(text)
     return relative if relative is not None else _local_reset_delay(text, now)
+
+
+def _structured_delay(text: str, now: datetime) -> int | None:
+    epoch = _EPOCH_PIPE_RE.search(text)
+    if epoch:
+        stamp = int(epoch.group(1))
+        seconds = stamp / 1000 if stamp > 100_000_000_000 else stamp
+        return min(MAX_RETRY_AFTER_S, max(0, math.ceil(seconds - now.timestamp())))
+    delay = _RETRY_DELAY_RE.search(text)
+    if delay:
+        value = float(delay.group(1)) / (1000 if (delay.group(2) or "").lower() == "ms" else 1)
+        return math.ceil(min(value, MAX_RETRY_AFTER_S))
+    return _named_date_delay(text, now)
+
+
+def _named_date_delay(text: str, now: datetime) -> int | None:
+    match = _NAMED_DATE_RE.search(text)
+    if not match:
+        return None
+    month, day, year, hour, minute, meridiem, zone = match.groups()
+    months = {name.lower(): i for i, name in enumerate(calendar.month_abbr) if name}
+    try:
+        tz = ZoneInfo(zone or "UTC")
+        local = now.astimezone(tz)
+        h = int(hour)
+        if not 1 <= h <= 12:
+            return None
+        h = h % 12 + (12 if meridiem.lower() == "pm" else 0)
+        args = (months[month.lower()], int(day), h, int(minute))
+        reset = datetime(int(year) if year else local.year, *args, tzinfo=tz)
+        if not year and (now - reset).total_seconds() > 86400:
+            reset = datetime(local.year + 1, *args, tzinfo=tz)
+    except (KeyError, ValueError, ZoneInfoNotFoundError):
+        return None
+    return min(MAX_RETRY_AFTER_S, max(0, math.ceil(reset.timestamp() - now.timestamp())))
 
 
 def _parse_iso(stamp: str) -> datetime | None:

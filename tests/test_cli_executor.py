@@ -1161,6 +1161,8 @@ def test_agy_resource_exhausted_is_quota() -> None:
 def test_claude_event_reset_takes_precedence(monkeypatch) -> None:
     from datetime import UTC, datetime
 
+    import yaml
+
     import onechat.executors.cli as cli_module
 
     monkeypatch.setattr(cli_module, "_utc_now", lambda: datetime.fromtimestamp(1893456000, UTC))
@@ -1176,5 +1178,7 @@ def test_claude_event_reset_takes_precedence(monkeypatch) -> None:
         ),
     ]
     runner = FakeProcessRunner(lines=lines, exit_code=1)
-    result = asyncio.run(executor(runner).run(_req()))
+    path = Path(__file__).resolve().parents[1] / "src/onechat/profiles/claude.yaml"
+    profile = CliProfile(**yaml.safe_load(path.read_text()))
+    result = asyncio.run(executor(runner, profile=profile).run(_req()))
     assert result.retry_after_s == 5
