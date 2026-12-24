@@ -326,3 +326,18 @@ def test_api_messages_respects_total_content_budget() -> None:
     prompt = "FINAL"
     msgs = api_messages(session(summary="S" * 1000, summary_upto=-1), turns, prompt, cfg)
     assert sum(len(m.content) for m in msgs) <= 500 + len(prompt)
+
+
+def test_handoff_strips_terminal_controls_and_uses_longer_fence() -> None:
+    text = "\x1b]8;;https://example.invalid\x07link\x1b]8;;\x07 \x1b[31mred\x1b[0m " + chr(96) * 4
+    brief = handoff_brief(session(), [turn(0, "user", text)], "", False, CFG)
+    assert "\x1b" not in brief
+    assert "link red" in brief
+    assert chr(96) * 5 in brief
+    assert "historical" in brief.lower()
+
+
+def test_handoff_fence_respects_small_budget() -> None:
+    cfg = HandoffConfig(brief_max_chars=500, turn_max_chars=1000)
+    brief = handoff_brief(session(), [turn(0, "user", chr(96) * 400)], "", False, cfg)
+    assert len(brief) <= 500 and brief.rstrip().endswith("</asf-handoff>")
