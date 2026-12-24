@@ -114,3 +114,19 @@ def test_claude_singleflight(tmp_path) -> None:
         release.set()
         assert first.result() == second.result()
     assert len(calls) == 1
+
+
+def test_rate_limit_preserves_last_good_after_stale_network_failure(tmp_path) -> None:
+    from onechat.usage_probe import UsageProbe
+
+    (tmp_path / ".credentials.json").write_text(
+        json.dumps({"claudeAiOauth": {"accessToken": "secret-value"}})
+    )
+    now = [1000.0]
+    responses = iter([(200, {"five_hour": {"utilization": 25}}), (503, {}), (429, {})])
+    probe = UsageProbe(fetch=lambda *_: next(responses), clock=lambda: now[0])
+    first = probe.claude(tmp_path)
+    now[0] += 2000
+    assert probe.claude(tmp_path).status == "unavailable"
+    now[0] += 301
+    assert probe.claude(tmp_path) == first
