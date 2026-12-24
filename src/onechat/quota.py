@@ -12,7 +12,8 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .config import CliProfile, CooldownPolicy
 from .contracts import ExecutorSpec, Stop, TurnResult
@@ -25,12 +26,25 @@ _RPD_WINDOW_S = 86400
 _FAILURE_STOPS = ("quota", "timeout")
 
 _ABSOLUTE_RE = re.compile(r"resets? at (\d{4}-\d{2}-\d{2}T[0-9:.]+(?:Z|[+-]\d{2}:\d{2}))", re.I)
+_UNITS = r"days?|hours?|minutes?|mins?|seconds?|secs?|ms|h|m|s"
 _RELATIVE_RE = re.compile(
-    r"(?:try again|retry|wait|resets?)\s*(?:in|after)?\s*"
-    r"((?:\d+(?:\.\d+)?\s*(?:h|ms|m|s)\b[\s,]*)+)",
+    rf"(?:try again|retry|wait|resets?)\s*(?:in|after)?\s*"
+    rf"((?:\d+(?:\.\d+)?\s*(?:{_UNITS})\b[\s,]*)+)",
     re.I,
 )
-_UNIT_SECONDS = {"h": 3600.0, "ms": 0.001, "m": 60.0, "s": 1.0}
+_DURATION_PART = re.compile(rf"(\d+(?:\.\d+)?)\s*({_UNITS})\b", re.I)
+_UNIT_SECONDS = {
+    "d": 86400,
+    "h": 3600,
+    "m": 60,
+    "s": 1,
+    "ms": 0.001,
+}
+_LOCAL_RESET = re.compile(
+    r"\bresets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?"
+    r"(?![\w:])(?:\s*\(([^)]+)\))?",
+    re.I,
+)
 _KEYWORDS = ("try again", "retry", "resets", "usage limit", "rate limit", "quota", "wait")
 MAX_RETRY_AFTER_S = 30 * 86400
 
@@ -47,7 +61,8 @@ def parse_retry_after(text: str, now: datetime) -> int | None:
         reset = _parse_iso(absolute.group(1))
         if reset is not None:
             return min(max(int((reset - now).total_seconds()), 0), MAX_RETRY_AFTER_S)
-    return _relative_from_phrase(text)
+    relative = _relative_from_phrase(text)
+    return relative if relative is not None else _local_reset_delay(text, now)
 
 
 def _parse_iso(stamp: str) -> datetime | None:
@@ -65,9 +80,42 @@ def _relative_from_phrase(text: str) -> int | None:
     if not phrase:
         return None
     total = 0.0
-    for number, unit in re.findall(r"(\d+(?:\.\d+)?)\s*(h|ms|m|s)\b", phrase.group(1), re.I):
-        total += float(number) * _UNIT_SECONDS[unit.lower()]
-    return min(math.ceil(total), MAX_RETRY_AFTER_S) if total > 0 else None
+    for number, unit in _DURATION_PART.findall(phrase.group(1)):
+        unit = unit.lower()
+        scale = _UNIT_SECONDS.get(unit) or _UNIT_SECONDS[unit[0]]
+        total += float(number) * scale
+    return math.ceil(min(total, MAX_RETRY_AFTER_S)) if total > 0 else None
+
+
+def _local_reset_delay(text: str, now: datetime) -> int | None:
+    """Adapted from sideboard (Apache-2.0). Resolve resets on the local calendar."""
+    match = _LOCAL_RESET.search(text)
+    if not match:
+        return None
+    hour, minute, meridiem, zone = match.groups()
+    if minute is None and meridiem is None:
+        return None
+    h, m = int(hour), int(minute or 0)
+    if m > 59 or (meridiem and not 1 <= h <= 12) or (not meridiem and h > 23):
+        return None
+    if meridiem:
+        h = h % 12 + (12 if meridiem.lower() == "pm" else 0)
+    try:
+        tz = ZoneInfo(zone or "UTC")
+    except (ZoneInfoNotFoundError, ValueError):
+        return None
+    now = now if now.tzinfo else now.replace(tzinfo=UTC)
+    local = now.astimezone(tz)
+    day = local.date()
+    reset = datetime(day.year, day.month, day.day, h, m, tzinfo=tz)
+    delta = (reset.astimezone(UTC) - now.astimezone(UTC)).total_seconds()
+    if abs(delta) <= 60:
+        return 0
+    if delta < 0:
+        day += timedelta(days=1)
+        reset = datetime(day.year, day.month, day.day, h, m, tzinfo=tz)
+        delta = (reset.astimezone(UTC) - now.astimezone(UTC)).total_seconds()
+    return min(max(0, math.ceil(delta)), MAX_RETRY_AFTER_S)
 
 
 def _utc_now_ts() -> float:
