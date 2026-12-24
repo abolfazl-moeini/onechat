@@ -128,7 +128,13 @@ def build_request(
         if (turns or interrupted)
         else (bootstrap_prompt(prompt, wd) if boot else prompt)
     )
-    return TurnRequest(prompt=brief, workdir=wd, timeout_s=t_s, inactivity_timeout_s=i_s)
+    return TurnRequest(
+        prompt=brief,
+        workdir=wd,
+        timeout_s=t_s,
+        inactivity_timeout_s=i_s,
+        isolate_plugins=need.isolate_plugins,
+    )
 
 
 def _native_request(
@@ -157,6 +163,7 @@ def _native_request(
         native_session_id=str(native["native_id"]),
         timeout_s=timeout_s,
         inactivity_timeout_s=inactivity_s,
+        isolate_plugins=need.isolate_plugins,
     )
 
 

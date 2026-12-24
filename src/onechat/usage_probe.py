@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
 import math
@@ -84,13 +85,16 @@ def parse_codex_usage(
 ) -> PlanQuotaSnapshot:
     limits = _mapping(data.get("rate_limit"))
     windows = _codex_windows(limits, "", now)
-    raw_extras = data.get("additional_rate_limits")
-    for extra in raw_extras if isinstance(raw_extras, list) else ():
-        extra = _mapping(extra)
-        name = str(extra.get("limit_name") or "additional")
-        windows.extend(_codex_windows(_mapping(extra.get("rate_limit")), name + ":", now))
-    credits = _mapping(data.get("credits"))
     blocked = limits.get("limit_reached") is True or limits.get("allowed") is False
+    raw_extras = data.get("additional_rate_limits")
+    for idx, extra in enumerate(raw_extras if isinstance(raw_extras, list) else ()):
+        extra = _mapping(extra)
+        name = str(extra.get("limit_name") or extra.get("metered_feature") or f"additional_{idx}")
+        extra_limits = _mapping(extra.get("rate_limit"))
+        if extra_limits.get("limit_reached") is True or extra_limits.get("allowed") is False:
+            blocked = True
+        windows.extend(_codex_windows(extra_limits, name + ":", now))
+    credits = _mapping(data.get("credits"))
     return PlanQuotaSnapshot(
         provider="codex",
         checked_at=now,
@@ -195,8 +199,20 @@ class UsageProbe:
         """Read-only synchronous probe; wrap with asyncio.to_thread in async callers."""
         return self._cached("claude", config_dir, force)
 
+    def _fingerprint(self, provider: str, path: Path) -> str:
+        if provider == "codex":
+            data = _credentials(path / "auth.json")
+            tokens = _mapping(data.get("tokens"))
+            raw = f"{data.get('email')}|{tokens.get('account_id')}|{tokens.get('access_token')}"
+        else:
+            data = _mapping(_credentials(path / ".credentials.json").get("claudeAiOauth"))
+            env_token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") if self._allow_env_token else ""
+            raw = f"{env_token}|{data.get('accessToken')}"
+        return hashlib.sha256(raw.encode("utf-8", "ignore")).hexdigest()[:16]
+
     def _cached(self, provider: str, path: Path, force: bool) -> PlanQuotaSnapshot:
-        key = (provider, str(path.expanduser().resolve()))
+        resolved = str(path.expanduser().resolve())
+        key = (provider, resolved, self._fingerprint(provider, Path(resolved)))
         while True:
             with self._lock:
                 now = self._clock()
@@ -215,16 +231,17 @@ class UsageProbe:
                 )
             force = False
         try:
-            snapshot, code = self._probe(provider, Path(key[1]), now)
-            backoff = now + 300 if code == 429 or code >= 500 else now
+            snapshot, code = self._probe(provider, Path(resolved), now)
+            transient = code == 429 or code >= 500
+            backoff = now + 300 if transient else now
             with self._lock:
                 if code == 200:
                     self._last_good[key] = snapshot
                 elif code in (401, 403):
                     self._last_good.pop(key, None)
-                else:
+                elif transient:
                     good = self._last_good.get(key)
-                    if good and (code == 429 or (code >= 500 and now - good.checked_at <= 1800)):
+                    if good and (code == 429 or now - good.checked_at <= 1800):
                         snapshot = good
                 self._cache[key] = (snapshot, now + 90, backoff)
             return snapshot
@@ -274,9 +291,7 @@ class UsageProbe:
         if code in (401, 403):
             return empty, code
         if code != 200:
-            return empty.model_copy(
-                update={"status": "unavailable"}
-            ), code if code >= 500 or code == 429 else 503
+            return empty.model_copy(update={"status": "unavailable"}), code
         if not isinstance(payload, dict):
             return empty.model_copy(update={"status": "unavailable"}), 503
         try:

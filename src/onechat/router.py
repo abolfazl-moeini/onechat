@@ -345,21 +345,13 @@ class Router:
             and not result.text
             and not tool_seen
             and spec.kind == "cli"
-            and spec.profile == "codex"
+            and spec.profile in ("codex", "claude")
         ):
             elapsed = max(0.0, self._clock() - started)
             remaining = max(1, int(req.timeout_s - elapsed))
             isolated = req.model_copy(update={"isolate_plugins": True, "timeout_s": remaining})
             return await executor.run(isolated, on_event), bool(req.native_session_id)
         if result.stop == Stop.ERROR and req.native_session_id and stale_session(result.error):
-            self.quota.record(
-                spec,
-                result,
-                session_id,
-                run_id,
-                all_specs=[e.spec for e in self.executors.values()],
-                profiles=self.config.profiles,
-            )
             self.store.set_native(session_id, spec.id, "", -1, owner=owner)  # invalidate (T12a)
             fresh = await self._build_request(session_id, spec, need, prompt, failed)
             return await executor.run(fresh, on_event), False

@@ -214,7 +214,13 @@ def test_probe_404_does_not_backoff_or_reuse_last_good(tmp_path) -> None:
         json.dumps({"claudeAiOauth": {"accessToken": "tok-1"}})
     )
     now = [1000.0]
-    responses = iter([(200, {"five_hour": {"utilization": 10}}), (404, {}), (200, {"five_hour": {"utilization": 20}})])
+    responses = iter(
+        [
+            (200, {"five_hour": {"utilization": 10}}),
+            (404, {}),
+            (200, {"five_hour": {"utilization": 20}}),
+        ]
+    )
     probe = UsageProbe(fetch=lambda *_: next(responses), clock=lambda: now[0])
     assert probe.claude(tmp_path).windows[0].used_percent == 10
     now[0] += 100
@@ -227,7 +233,11 @@ def test_probe_cache_invalidates_when_account_changes_in_same_dir(tmp_path) -> N
     from onechat.usage_probe import UsageProbe
 
     auth = tmp_path / "auth.json"
-    auth.write_text(json.dumps({"email": "a@example.com", "tokens": {"access_token": "tok-a", "account_id": "1"}}))
+    auth.write_text(
+        json.dumps(
+            {"email": "a@example.com", "tokens": {"access_token": "tok-a", "account_id": "1"}}
+        )
+    )
     calls = []
 
     def fetch(url, headers):
@@ -236,7 +246,11 @@ def test_probe_cache_invalidates_when_account_changes_in_same_dir(tmp_path) -> N
 
     probe = UsageProbe(fetch=fetch, clock=lambda: 1000.0)
     first = probe.codex(tmp_path)
-    auth.write_text(json.dumps({"email": "b@example.com", "tokens": {"access_token": "tok-b", "account_id": "2"}}))
+    auth.write_text(
+        json.dumps(
+            {"email": "b@example.com", "tokens": {"access_token": "tok-b", "account_id": "2"}}
+        )
+    )
     second = probe.codex(tmp_path)
     assert first.account_key == ("a@example.com", "1")
     assert second.account_key == ("b@example.com", "2")

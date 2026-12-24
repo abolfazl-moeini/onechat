@@ -1102,7 +1102,10 @@ def test_cli_tool_event_redacts_cookie_and_password_without_stripping_paths() ->
                     "type": "item.completed",
                     "item": {
                         "type": "command_execution",
-                        "command": 'curl -H "Cookie: sid=topsecret" /Users/alice/app password="abc"',
+                        "command": (
+                            'curl -H "Cookie: sid=topsecret"\n'
+                            '/Users/alice/app password="secretpass"'
+                        ),
                     },
                 }
             )
@@ -1111,7 +1114,7 @@ def test_cli_tool_event_redacts_cookie_and_password_without_stripping_paths() ->
     asyncio.run(executor(runner).run(_req(), on_event=events.append))
     tool = next(e.text for e in events if e.kind == "tool")
     assert "topsecret" not in tool
-    assert 'password="abc"' not in tool
+    assert "secretpass" not in tool
     assert "/Users/alice/app" in tool
 
 

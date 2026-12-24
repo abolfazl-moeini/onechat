@@ -40,6 +40,7 @@ class Need(BaseModel):
     skills: tuple[str, ...] = ()
     failures: int = Field(default=0, ge=0)  # negative escalation makes no sense (T10)
     timeout_s: int | None = Field(default=None, ge=1)
+    isolate_plugins: bool = False
 
     @field_validator("skills", mode="before")
     @classmethod

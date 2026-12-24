@@ -1103,10 +1103,14 @@ def test_stale_session_retry_preserves_usage_count_and_session_cost_sum() -> Non
     router, store, _ = make_router({"claude": a})
     setup_session(store)
     store.set_native("s1", "claude", "nat-1", 0)
-    reply = asyncio.run(router.turn("s1", "q", need_any(executor_id="claude", allow_fallback=False)))
+    reply = asyncio.run(
+        router.turn("s1", "q", need_any(executor_id="claude", allow_fallback=False))
+    )
     assert reply.text == "fresh ok"
     assert store.conn.execute("SELECT COUNT(*) FROM usage").fetchone()[0] == 1
-    assert store.conn.execute("SELECT SUM(cost_usd) FROM usage").fetchone()[0] == pytest.approx(0.80)
+    assert store.conn.execute("SELECT SUM(cost_usd) FROM usage").fetchone()[0] == pytest.approx(
+        0.80
+    )
     store.close()
 
 

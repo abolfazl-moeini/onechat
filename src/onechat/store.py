@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .redact import make_redactor
+from .redact import make_secret_redactor
 
 logger = logging.getLogger("onechat.store")
 
@@ -71,7 +71,9 @@ class Store:
         api_key_envs: list[str] | None = None,
         secret_values: list[str] | None = None,
     ) -> None:
-        self._redact = make_redactor(list(api_key_envs or []), extra_values=secret_values or ())
+        self._redact = make_secret_redactor(
+            list(api_key_envs or []), extra_values=secret_values or ()
+        )
         _secure_sqlite(path)
         self._conn = sqlite3.connect(str(path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row

@@ -238,7 +238,7 @@ def test_empty_ps_table_falls_back_and_fatal_survives_long_stderr() -> None:
     s.feed(b"FATAL ERROR: heap out of memory\n")
     tail = b""
     for i in range(20):
-        tail = s.feed(f"line {i}: " + ("x" * 350) + "\n")
+        tail = s.feed(f"line {i}: {'x' * 350}\n".encode())
     assert len(tail) <= 4096
     assert b"FATAL ERROR: heap out of memory" in tail
 

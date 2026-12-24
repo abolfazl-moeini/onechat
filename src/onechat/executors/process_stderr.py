@@ -18,20 +18,25 @@ class StderrLines:
         self.fatal: str | None = None
         self.pending = b""
 
-    def feed(self, chunk: bytes) -> bytes:
+    def feed(self, chunk: bytes, *, max_bytes: int = 4096) -> bytes:
         self.pending += chunk
         while b"\n" in self.pending:
             line, _, self.pending = self.pending.partition(b"\n")
             self._add(line.decode("utf-8", "replace"))
-        if len(self.pending) > 4096:
-            self.pending = self.pending[-4096:]
+        if len(self.pending) > max_bytes:
+            self.pending = self.pending[-max_bytes:]
         lines = list(self.lines)
+        fatal_bytes = b""
         if self.fatal and self.fatal not in lines:
-            lines.insert(0, self.fatal)
-        if not lines and not self.pending:
+            fatal_bytes = (self.fatal + "\n").encode()[: min(512, max_bytes)]
+        elif self.fatal:
+            lines = [line for line in lines if line != self.fatal]
+            fatal_bytes = (self.fatal + "\n").encode()[: min(512, max_bytes)]
+        if not fatal_bytes and not lines and not self.pending:
             return b""
-        prefix = ("\n".join(lines) + "\n").encode() if lines else b""
-        return prefix + self.pending
+        tail = (("\n".join(lines) + "\n").encode() if lines else b"") + self.pending
+        room = max(0, max_bytes - len(fatal_bytes))
+        return fatal_bytes + (tail[-room:] if room else b"")
 
     def _add(self, line: str) -> None:
         lowered = line.lower()

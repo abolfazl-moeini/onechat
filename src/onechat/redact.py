@@ -133,13 +133,30 @@ def _mask_cookie_header(match: re.Match[str]) -> str:
     return prefix + ";".join(out_parts)
 
 
-def redact_diagnostic(text: str) -> str:
-    """Mask additional secrets in diagnostic messages without changing public text."""
+def redact_secrets(text: str) -> str:
+    """Mask secret tokens, sensitive KV values, and secret headers without stripping paths/PII."""
     out = redact(text)
     out = _QUOTED_VALUE.sub(_mask_quoted, out)
     out = _COOKIE_HEADER.sub(_mask_cookie_header, out)
     out = _HEADER_VALUE.sub(lambda m: m.group(1) + MASK, out)
-    out = _BARE_VALUE.sub(_mask_bare, out)
+    return _BARE_VALUE.sub(_mask_bare, out)
+
+
+def make_secret_redactor(
+    api_key_envs: list[str], extra_values: Iterable[str] = ()
+) -> Callable[[str], str]:
+    """Build a secret-only redactor for tool events and persisted transcript text."""
+    configured = make_redactor(api_key_envs, extra_values)
+
+    def clean(text: str) -> str:
+        return redact_secrets(configured(text))
+
+    return clean
+
+
+def redact_diagnostic(text: str) -> str:
+    """Mask additional secrets in diagnostic messages without changing public text."""
+    out = redact_secrets(text)
     out = _EMAIL.sub(MASK, out)
     return _HOME.sub(lambda m: m.group(1) + MASK, out)
 

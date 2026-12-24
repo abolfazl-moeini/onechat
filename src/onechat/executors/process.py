@@ -196,7 +196,9 @@ class AsyncProcessRunner:
             while pumps or proc.returncode is None:
                 now = time.monotonic()
                 if proc.returncode is not None:
-                    exited_at = exited_at or now
+                    if exited_at is None:
+                        exited_at = now
+                        await self._refresh_tree(proc.pid)
                     active = max(exited_at, last_active[0] if last_active else exited_at)
                     if now - active >= 0.75 or now - exited_at >= 5:
                         break
@@ -286,7 +288,7 @@ class AsyncProcessRunner:
                 break
             if last_active is not None:
                 last_active[0] = time.monotonic()
-            buf[:] = lines.feed(raw)[-STDERR_TAIL_BYTES:]
+            buf[:] = lines.feed(raw, max_bytes=STDERR_TAIL_BYTES)
 
     async def _targets(self, pid: int, *, unreaped: bool = False) -> set[int]:
         if pid <= 1 or pid == os.getpgrp():
@@ -296,7 +298,7 @@ class AsyncProcessRunner:
         if state is None:
             return set()
         start, known, pids, groups = state
-        if rows is None:
+        if not rows:
             return {group for group in ({pid} | known) if group > 1 and group not in groups}
         return collect_signal_targets(pid, rows, known, pids, groups, root_start=start)
 
@@ -311,6 +313,9 @@ class AsyncProcessRunner:
             await asyncio.sleep(0.2)
             if proc.returncode is None and os.getpgid(proc.pid) == proc.pid:
                 os.killpg(proc.pid, signal.SIGKILL)
+        if getattr(proc, "returncode", None) is None:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(proc.wait(), timeout=1)
 
     async def _terminate_group(self, proc: asyncio.subprocess.Process) -> None:
         if proc.pid not in self._trees:

@@ -19,7 +19,7 @@ from pathlib import Path
 from ..config import CliProfile
 from ..contracts import ExecutorSpec, OnEvent, Stop, TurnRequest, TurnResult
 from ..quota import parse_retry_after
-from ..redact import make_diagnostic_redactor, make_redactor
+from ..redact import make_diagnostic_redactor, make_redactor, make_secret_redactor
 from ..selector import is_high_effort_benchmark
 from ..transport import ErrorKind, classify_cli_failure_text, classify_transport_error
 from .parsers import StreamParser
@@ -109,7 +109,9 @@ def build_argv(
         "workdir": resolved_workdir,
     }
     large = len(req.prompt.encode("utf-8")) > _MAX_ARGV_PROMPT_BYTES
-    via_stdin = profile.prompt_via == "stdin" or (profile.large_prompt_via_stdin and large)
+    via_stdin = profile.prompt_via == "stdin" or (
+        profile.large_prompt_via_stdin and large and not req.native_session_id
+    )
     if not via_stdin and large:
         raise ValueError("prompt exceeds the safe argv limit; use a profile with prompt_via: stdin")
     flag_like = req.prompt.startswith("-")
@@ -202,6 +204,9 @@ class CliExecutor:
         self._redact = make_redactor(
             list(self.spec.env.keys()), extra_values=self.spec.env.values()
         )
+        self._secret_redact = make_secret_redactor(
+            list(self.spec.env.keys()), extra_values=self.spec.env.values()
+        )
 
     def available(self) -> bool:
         return self._which(self.profile.binary) is not None
@@ -254,7 +259,7 @@ class CliExecutor:
             if on_event is not None:
                 for event in stream.feed(line):  # O(N): each line parsed exactly once (T07)
                     with contextlib.suppress(Exception):
-                        on_event(event.model_copy(update={"text": self._redact(event.text)}))
+                        on_event(event.model_copy(update={"text": self._secret_redact(event.text)}))
             else:
                 stream.feed(line)
 
@@ -301,11 +306,15 @@ class CliExecutor:
             )
         return self._classify_failure(proc, parsed, duration)
 
-    def _failure_kind(self, error_text: str) -> ErrorKind | None:
+    def _failure_kind(
+        self, error_text: str, *, text: str = "", output_tokens: int = 0
+    ) -> ErrorKind | None:
         lowered = error_text.lower()
         if any(pattern.lower() in lowered for pattern in self.profile.unavailable_patterns):
             return "structural_local"
-        kind, _ = classify_transport_error(RuntimeError(error_text))
+        kind, _ = classify_transport_error(
+            RuntimeError(error_text), text=text, output_tokens=output_tokens
+        )
         return (
             kind
             if kind in ("waf_html", "structural_local", "proxy_auth", "pre_send_transient")
@@ -345,7 +354,9 @@ class CliExecutor:
     def _classify_diagnostic(
         self, parsed, diagnostic: str, error_text: str, base: dict
     ) -> TurnResult | None:
-        kind = self._failure_kind(diagnostic)
+        has_tool = any(e.kind == "tool" for e in parsed.events)
+        out_tokens = max(parsed.usage.output_tokens, 1 if has_tool else 0)
+        kind = self._failure_kind(diagnostic, text=parsed.text, output_tokens=out_tokens)
         if kind:
             return TurnResult(
                 stop=Stop.ERROR, error_kind=kind, error=self._diagnostic(error_text), **base
