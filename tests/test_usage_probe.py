@@ -341,3 +341,47 @@ def test_api_key_account_skips_oauth_probe(tmp_path, monkeypatch) -> None:
     probe = UsageProbe(fetch=lambda *_: (_ for _ in ()).throw(AssertionError("unexpected fetch")))
     assert probe.codex(tmp_path).status == "unavailable"
     assert probe.claude(tmp_path).status == "unavailable"
+
+
+def test_macos_keychain_nfc_default_home_and_hex_decode(tmp_path) -> None:
+    import unicodedata
+
+    from onechat.macos_keychain import claude_keychain_service_name, decode_mac_keychain_secret
+
+    from onechat.usage_probe import UsageProbe
+
+    name = str(tmp_path / "café")
+    assert claude_keychain_service_name(name) == claude_keychain_service_name(
+        unicodedata.normalize("NFD", name)
+    )
+    assert claude_keychain_service_name(tmp_path / ".claude", default_home=tmp_path) == (
+        "Claude Code-credentials"
+    )
+    raw = '{"claudeAiOauth":{"accessToken":"token"}}'
+    assert decode_mac_keychain_secret(raw.encode().hex()) == raw
+    calls = []
+    probe = UsageProbe(keychain_reader=lambda service: calls.append(service) or raw)
+    assert probe.claude(tmp_path).status == "token_expired"
+    assert not calls
+
+
+def test_keychain_is_opt_in_and_uses_profile_account_email(tmp_path) -> None:
+    from onechat.usage_probe import UsageProbe
+
+    (tmp_path / ".claude.json").write_text(
+        json.dumps({"oauthAccount": {"emailAddress": "a@b.test"}})
+    )
+    calls = []
+
+    def reader(service):
+        calls.append(service)
+        return json.dumps({"claudeAiOauth": {"accessToken": "keychain-token"}})
+
+    def fetch(url, headers):
+        assert headers["Authorization"] == "Bearer keychain-token"
+        return 200, {"five_hour": {"utilization": 5}}
+
+    probe = UsageProbe(fetch=fetch, clock=lambda: 1000, use_keychain=True, keychain_reader=reader)
+    snap = probe.claude(tmp_path)
+    assert snap.status == "live" and snap.account_key == ("a@b.test", None)
+    assert len(calls) == 1

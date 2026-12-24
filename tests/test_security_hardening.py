@@ -273,3 +273,14 @@ def test_child_env_minimal_by_default_and_opt_in(monkeypatch) -> None:
     inherited = spec.model_copy(update={"inherit_env": True})
     assert _child_env(inherited)["UNRELATED_SECRET"] == "top-secret-value"
     assert _child_env(inherited)["SSH_AUTH_SOCK"] == "/tmp/agent.sock"
+
+
+def test_git_state_ignores_parent_repo_from_subdir(tmp_path: Path) -> None:
+    repo = tmp_path / "parent"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    sub = repo / "sub"
+    sub.mkdir()
+    (sub / "file.txt").write_text("untracked")
+    assert git_state(sub) == ""
+    assert asyncio.run(async_git_state(sub)) == ""

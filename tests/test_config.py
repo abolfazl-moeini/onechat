@@ -427,3 +427,17 @@ def test_env_file_loader_does_not_leak_between_homes(tmp_path, monkeypatch) -> N
     assert os.environ[key] == "two"
     monkeypatch.delenv(key, raising=False)
     _ENV_FILE_OWNED.pop(key, None)
+
+
+def test_config_rejects_duplicate_yaml_keys_allows_merge(tmp_path: Path) -> None:
+    import yaml
+
+    from onechat.config import _read_yaml
+
+    path = tmp_path / "config.yaml"
+    path.write_text("key: first\nkey: second\n")
+    with pytest.raises(yaml.YAMLError):
+        _read_yaml(path)
+    path.write_text("base: &base\n  key: first\nmerged:\n  <<: *base\n  other: second\n")
+    assert _read_yaml(path)["merged"] == {"key": "first", "other": "second"}
+    load_config(home=tmp_path)

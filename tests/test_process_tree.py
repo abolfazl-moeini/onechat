@@ -264,3 +264,36 @@ def test_terminate_untracked_reaps_killed_process(monkeypatch) -> None:
     asyncio.run(runner._terminate_untracked(proc))  # type: ignore[arg-type]
     assert proc.waited >= 1
     assert proc.returncode == -15
+
+
+def test_signal_plan_never_signals_foreign_groups_and_rechecks_child_start(monkeypatch) -> None:
+    import signal
+
+    from onechat.executors.process_tree import ProcessRow, collect_signal_plan
+
+    rows = [
+        ProcessRow(55555, 1, 55555, "root"),
+        ProcessRow(55556, 55555, 99999, "child"),
+        ProcessRow(99998, 1, 99999, "protected"),
+        ProcessRow(55557, 55555, 77777, "foreign"),
+    ]
+    groups, direct = collect_signal_plan(55555, rows, {55555}, {1, 99998}, {1, 99999})
+    assert groups == {55555}
+    assert direct == {55556: "child"}
+    signals = []
+    monkeypatch.setattr("os.killpg", lambda pid, sig: signals.append(("group", pid, sig)))
+    monkeypatch.setattr("os.kill", lambda pid, sig: signals.append(("pid", pid, sig)))
+    passes = iter(
+        [rows, [r if r.pid != 55556 else ProcessRow(55556, 55555, 99999, "reused") for r in rows]]
+    )
+    runner = AsyncProcessRunner(process_table_reader=lambda: next(passes))
+    runner._trees[55555] = ("root", {55555}, {1, 99998}, {1, 99999})
+
+    class Proc:
+        pid = 55555
+        returncode = 0
+
+    asyncio.run(runner._terminate_group(Proc()))  # type: ignore[arg-type]
+    assert ("group", 55555, signal.SIGSTOP) in signals
+    assert ("group", 55555, signal.SIGKILL) in signals
+    assert not any(pid in (99999, 77777, 55556) for _, pid, _ in signals)

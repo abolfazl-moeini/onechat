@@ -177,3 +177,18 @@ def test_diagnostic_masks_medium_short_secret_values_but_keeps_placeholders() ->
         assert leaked not in out
     safe = '{"token":"true","secret":"null","password":"abc"} token=abc'
     assert redact_diagnostic(safe) == safe
+
+
+def test_redact_pem_and_two_pass_json() -> None:
+    import json
+
+    from onechat.redact import redact_json, redact_tree
+
+    pem = "-----BEGIN PRIVATE KEY-----\nprivate material\n-----END PRIVATE KEY-----"
+    token = "sk-abcdefghijklmnop123456"
+    tree = {"nested": [pem, ("line\n" + token, 3, False, None)]}
+    cleaned = redact_tree(tree)
+    encoded = redact_json(tree)
+    assert "private material" not in encoded and token not in encoded
+    assert json.loads(encoded)["nested"][0] == "[REDACTED]"
+    assert redact_tree(cleaned) == cleaned
