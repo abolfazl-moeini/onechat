@@ -1065,6 +1065,56 @@ def test_reconnecting_error_in_stderr_is_not_dropped_as_noise() -> None:
     assert res.error_kind != "structural_local"
 
 
+def test_cli_partial_output_prevents_pre_send_transient() -> None:
+    runner = FakeProcessRunner(
+        exit_code=1,
+        stderr_tail="connection refused",
+        lines=['{"type":"item.completed","item":{"type":"agent_message","text":"partial answer"}}'],
+    )
+    res = asyncio.run(executor(runner).run(_req()))
+    assert res.error_kind != "pre_send_transient"
+
+
+def test_codex_large_prompt_resume_stays_on_argv_until_verified() -> None:
+    import yaml
+
+    from onechat.executors.cli import build_argv
+
+    path = Path(__file__).resolve().parents[1] / "src/onechat/profiles/codex.yaml"
+    profile = CliProfile(**yaml.safe_load(path.read_text()))
+    big = "x" * (128 * 1024 + 1)
+    try:
+        build_argv(profile, spec(), _req(prompt=big, native_session_id="thread-1"))
+    except ValueError as exc:
+        assert "argv limit" in str(exc)
+    else:
+        raise AssertionError("unverified large resume prompt should not use stdin '-'")
+
+
+def test_cli_tool_event_redacts_cookie_and_password_without_stripping_paths() -> None:
+    from onechat.contracts import Event
+
+    events: list[Event] = []
+    runner = FakeProcessRunner(
+        lines=[
+            json.dumps(
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "type": "command_execution",
+                        "command": 'curl -H "Cookie: sid=topsecret" /Users/alice/app password="abc"',
+                    },
+                }
+            )
+        ]
+    )
+    asyncio.run(executor(runner).run(_req(), on_event=events.append))
+    tool = next(e.text for e in events if e.kind == "tool")
+    assert "topsecret" not in tool
+    assert 'password="abc"' not in tool
+    assert "/Users/alice/app" in tool
+
+
 def test_stderr_quota_not_overridden_by_stdout_context_or_billing_text() -> None:
     profile = CODEX.model_copy(update={"quota_patterns": ["429 too many requests"]})
     r1 = FakeProcessRunner(

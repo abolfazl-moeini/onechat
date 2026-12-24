@@ -225,3 +225,42 @@ def test_terminate_group_kills_union_and_exited_leader_when_ps_fails(monkeypatch
     runner2._targets = fake_targets  # type: ignore[method-assign]
     asyncio.run(runner2._terminate_group(ExitedProc()))  # type: ignore[arg-type]
     assert (66666, signal.SIGKILL) in killed
+
+
+def test_empty_ps_table_falls_back_and_fatal_survives_long_stderr() -> None:
+    from onechat.executors.process_stderr import StderrLines
+
+    runner = AsyncProcessRunner(process_table_reader=lambda: [])
+    runner._trees[42424] = ("Mon Dec 21 08:25:20 2026", {42424}, {1}, {1})
+    assert asyncio.run(runner._targets(42424, unreaped=True)) == {42424}
+
+    s = StderrLines()
+    s.feed(b"FATAL ERROR: heap out of memory\n")
+    tail = b""
+    for i in range(20):
+        tail = s.feed(f"line {i}: " + ("x" * 350) + "\n")
+    assert len(tail) <= 4096
+    assert b"FATAL ERROR: heap out of memory" in tail
+
+
+def test_terminate_untracked_reaps_killed_process(monkeypatch) -> None:
+    killed: list[tuple[int, int]] = []
+    monkeypatch.setattr("os.getpgid", lambda pid: pid)
+    monkeypatch.setattr("os.killpg", lambda pgid, sig: killed.append((pgid, sig)))
+
+    class LiveProc:
+        def __init__(self) -> None:
+            self.pid = 77777
+            self.returncode: int | None = None
+            self.waited = 0
+
+        async def wait(self) -> int:
+            self.waited += 1
+            self.returncode = -15
+            return -15
+
+    proc = LiveProc()
+    runner = AsyncProcessRunner()
+    asyncio.run(runner._terminate_untracked(proc))  # type: ignore[arg-type]
+    assert proc.waited >= 1
+    assert proc.returncode == -15

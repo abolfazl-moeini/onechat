@@ -114,6 +114,18 @@ def test_diagnostic_false_positives_and_paths() -> None:
     assert "Admin" not in out
 
 
+def test_short_quoted_secret_masked_and_secret_redactor_preserves_paths() -> None:
+    from onechat.redact import redact_diagnostic, redact_secrets
+
+    assert "abc" not in redact_diagnostic('password="abc"')
+    assert redact_diagnostic('token="true"') == 'token="true"'
+    out = redact_secrets('Cookie: sid=secret123 password="abc" /Users/alice/work alice@example.com')
+    assert "secret123" not in out
+    assert '"abc"' not in out
+    assert "/Users/alice/work" in out
+    assert "alice@example.com" in out
+
+
 def test_diagnostic_configured_secrets(monkeypatch) -> None:
     from onechat.redact import make_diagnostic_redactor
 

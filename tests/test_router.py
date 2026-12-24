@@ -1078,3 +1078,55 @@ def test_stale_session_ignores_unrelated_thread_errors(message: str) -> None:
     assert not stale_session(message)
     assert stale_session("thread abc not found")
     assert stale_session("thread_id=abc-123 not found")
+
+
+def test_stale_session_retry_preserves_usage_count_and_session_cost_sum() -> None:
+    from onechat.contracts import Usage
+
+    a = FakeExecutor(
+        cli_spec("claude"),
+        [
+            TurnResult(
+                stop=Stop.ERROR,
+                error="session nat-1 not found upstream",
+                native_session_id="nat-1",
+                usage=Usage(session_cost_usd=0.50),
+            ),
+            TurnResult(
+                stop=Stop.DONE,
+                text="fresh ok",
+                native_session_id="nat-1",
+                usage=Usage(session_cost_usd=0.80),
+            ),
+        ],
+    )
+    router, store, _ = make_router({"claude": a})
+    setup_session(store)
+    store.set_native("s1", "claude", "nat-1", 0)
+    reply = asyncio.run(router.turn("s1", "q", need_any(executor_id="claude", allow_fallback=False)))
+    assert reply.text == "fresh ok"
+    assert store.conn.execute("SELECT COUNT(*) FROM usage").fetchone()[0] == 1
+    assert store.conn.execute("SELECT SUM(cost_usd) FROM usage").fetchone()[0] == pytest.approx(0.80)
+    store.close()
+
+
+def test_need_isolate_plugins_propagates_and_claude_retries_plugin_auth() -> None:
+    a = FakeExecutor(
+        cli_spec("claude"),
+        [TurnResult(stop=Stop.ERROR, error_kind="plugin_mcp_auth"), _ok()],
+    )
+    router, store, _ = make_router({"claude": a})
+    setup_session(store)
+    reply = asyncio.run(
+        router.turn("s1", "q", need_any(executor_id="claude", allow_fallback=False))
+    )
+    assert reply.executor_id == "claude"
+    assert [r.isolate_plugins for r in a.requests] == [False, True]
+
+    b = FakeExecutor(cli_spec("claude"), [_ok()])
+    router2, store2, _ = make_router({"claude": b})
+    setup_session(store2)
+    asyncio.run(router2.turn("s1", "q", need_any(isolate_plugins=True)))
+    assert b.requests[0].isolate_plugins is True
+    store.close()
+    store2.close()

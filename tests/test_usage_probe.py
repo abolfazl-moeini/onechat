@@ -179,6 +179,70 @@ def test_probe_does_not_leak_global_env_token_across_profiles_by_default(
     assert calls == []
 
 
+def test_codex_additional_bucket_blocked_and_metered_feature_names() -> None:
+    from onechat.usage_probe import parse_codex_usage
+
+    snap = parse_codex_usage(
+        {
+            "rate_limit": {"allowed": True, "limit_reached": False},
+            "additional_rate_limits": [
+                {
+                    "metered_feature": "spark",
+                    "rate_limit": {
+                        "allowed": False,
+                        "limit_reached": True,
+                        "primary_window": {"used_percent": 100},
+                    },
+                },
+                {
+                    "rate_limit": {"primary_window": {"used_percent": 10}},
+                },
+            ],
+        },
+        now=100.0,
+    )
+    assert snap.blocked is True
+    names = [w.name for w in snap.windows]
+    assert "spark:primary_window" in names
+    assert any(name.startswith("additional_") for name in names)
+
+
+def test_probe_404_does_not_backoff_or_reuse_last_good(tmp_path) -> None:
+    from onechat.usage_probe import UsageProbe
+
+    (tmp_path / ".credentials.json").write_text(
+        json.dumps({"claudeAiOauth": {"accessToken": "tok-1"}})
+    )
+    now = [1000.0]
+    responses = iter([(200, {"five_hour": {"utilization": 10}}), (404, {}), (200, {"five_hour": {"utilization": 20}})])
+    probe = UsageProbe(fetch=lambda *_: next(responses), clock=lambda: now[0])
+    assert probe.claude(tmp_path).windows[0].used_percent == 10
+    now[0] += 100
+    assert probe.claude(tmp_path).status == "unavailable"
+    now[0] += 100
+    assert probe.claude(tmp_path).windows[0].used_percent == 20
+
+
+def test_probe_cache_invalidates_when_account_changes_in_same_dir(tmp_path) -> None:
+    from onechat.usage_probe import UsageProbe
+
+    auth = tmp_path / "auth.json"
+    auth.write_text(json.dumps({"email": "a@example.com", "tokens": {"access_token": "tok-a", "account_id": "1"}}))
+    calls = []
+
+    def fetch(url, headers):
+        calls.append(headers["Authorization"])
+        return 200, {"rate_limit": {"primary_window": {"used_percent": len(calls) * 10}}}
+
+    probe = UsageProbe(fetch=fetch, clock=lambda: 1000.0)
+    first = probe.codex(tmp_path)
+    auth.write_text(json.dumps({"email": "b@example.com", "tokens": {"access_token": "tok-b", "account_id": "2"}}))
+    second = probe.codex(tmp_path)
+    assert first.account_key == ("a@example.com", "1")
+    assert second.account_key == ("b@example.com", "2")
+    assert len(calls) == 2
+
+
 def test_probe_handles_non_mapping_payload_from_fetch(tmp_path) -> None:
     from onechat.usage_probe import UsageProbe
 
