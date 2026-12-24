@@ -715,3 +715,33 @@ def test_provider_retry_after_survives_conflicting_transport_kind(tmp_path) -> N
     cd = store.get_cooldown(s.id)
     assert cd is not None and cd["until_ts"] == clock[0] + 45
     store.close()
+
+
+def test_local_reset_uses_calendar_day_across_dst() -> None:
+    from zoneinfo import ZoneInfo
+
+    la = ZoneInfo("America/Los_Angeles")
+    now = datetime(2026, 3, 7, 20, 0, tzinfo=la)
+    text = "You've hit your session limit · resets 7:10pm (America/Los_Angeles)"
+    assert parse_retry_after(text, now) == 22 * 3600 + 10 * 60
+
+
+def test_local_reset_grace_and_timezone_fallback() -> None:
+    now = datetime(2026, 11, 2, 19, 10, 30, tzinfo=UTC)
+    assert parse_retry_after("resets 7:10pm", now) == 0
+    assert parse_retry_after("resets 7:10pm (Bogus/Zone)", now) is None
+    assert parse_retry_after("rate limit 1000/1h", now) is None
+
+
+@pytest.mark.parametrize(
+    ("text", "seconds"),
+    [
+        ("resets in 2 hours", 7200),
+        ("try again in 45 minutes", 2700),
+        ("resets in 3 days", 259200),
+        ("retry after 2 seconds", 2),
+        ("wait 999 days", 30 * 86400),
+    ],
+)
+def test_long_relative_reset_units(text: str, seconds: int) -> None:
+    assert parse_retry_after(text, datetime.fromtimestamp(NOW, UTC)) == seconds
