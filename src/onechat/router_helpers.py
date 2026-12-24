@@ -20,7 +20,14 @@ from .selector import Need, order_candidates
 logger = logging.getLogger("onechat.router")
 
 TURN_TIMEOUT_S = 600
-_STALE_MARKERS = ("not found", "no such", "does not exist")
+_STALE_RE = re.compile(
+    r"no conversation found|cannot resume|invalid session|"
+    r"session\b(?!\s+(?:token|cookie|quota)\b).{0,40}\b"
+    r"(?:missing|expired|deleted|gone|not found|no such|does not exist)\b|"
+    r"failed to (?:load|resume|open) (?:the )?(?:session|conversation|thread)\b|"
+    r"thread\b.{0,40}\bnot found\b",
+    re.I,
+)
 _CODE_PROMPT_RE = re.compile(r"\b(?:review|code|implement|build|bug|test)\b", re.IGNORECASE)
 
 
@@ -28,8 +35,7 @@ def stale_session(error: str | None) -> bool:
     """True when an ERROR text says the native session is gone (T12a: retry fresh)."""
     if not error:
         return False
-    lowered = error.lower()
-    return "session" in lowered and any(marker in lowered for marker in _STALE_MARKERS)
+    return bool(_STALE_RE.search(error))
 
 
 async def git_state_of(git: Callable[[Path], Any], workdir: Path) -> str:

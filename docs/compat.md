@@ -47,3 +47,8 @@ flags were read from the local `--help` output but no live end-to-end capture ex
 Error subtypes and short recognized failure results are treated as errors. Child events
 cannot replace the parent session or contribute parent text and usage. Existing captured
 Claude, Qwen, and Gemini fixtures are covered by the offline parser suite.
+
+## Codex resume option order
+
+The profile places exec options before resume. Local Codex 0.179.0 help was checked.
+Live resume remains unverified. Approval policy defaults are unchanged.
