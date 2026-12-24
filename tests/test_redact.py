@@ -120,3 +120,10 @@ def test_diagnostic_configured_secrets(monkeypatch) -> None:
     monkeypatch.setenv("ONECHAT_TEST_SECRET", "configured-secret-value")
     clean = make_diagnostic_redactor(["ONECHAT_TEST_SECRET"], ["inline-secret-value"])
     assert clean("configured-secret-value inline-secret-value") == "[REDACTED] [REDACTED]"
+
+
+def test_diagnostic_preserves_nonsecret_quoted_values() -> None:
+    from onechat.redact import redact_diagnostic
+
+    text = '{"token":"true","secret":"null","password":"abc"}'
+    assert redact_diagnostic(text) == text

@@ -587,3 +587,32 @@ def test_proxy_change_and_connection_error_replace_client(monkeypatch) -> None:
 
     asyncio.run(scenario())
     assert len(clients) == 3
+
+
+def test_api_timeout_kinds_distinguish_provider_and_wall_clock() -> None:
+    exe = ApiExecutor(spec(), client_factory=lambda s: FakeOpenAI([]))
+    provider = openai.APITimeoutError(request=SimpleNamespace(headers={}))
+    assert exe._classify_exception(provider, 0).error_kind == "timeout_inactivity"
+    assert exe._classify_exception(TimeoutError(), 0).error_kind == "timeout_wall"
+
+
+def test_proxy_rotation_replaces_successful_client(monkeypatch) -> None:
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy-one.invalid")
+    clients = []
+
+    def factory(s):
+        client = FakeOpenAI([FakeChunk("ok")])
+        clients.append(client)
+        return client
+
+    exe = ApiExecutor(spec(), client_factory=factory)
+
+    async def scenario():
+        assert (await exe.run(req())).stop == Stop.DONE
+        assert (await exe.run(req())).stop == Stop.DONE
+        monkeypatch.setenv("HTTPS_PROXY", "http://proxy-two.invalid")
+        assert (await exe.run(req())).stop == Stop.DONE
+        await exe.aclose()
+
+    asyncio.run(scenario())
+    assert len(clients) == 2

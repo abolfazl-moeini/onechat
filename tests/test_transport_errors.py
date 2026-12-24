@@ -20,3 +20,18 @@ def test_transport_partial_output_is_never_pre_send() -> None:
     assert classify_transport_error(exc)[0] == "pre_send_transient"
     assert classify_transport_error(exc, text="partial")[0] != "pre_send_transient"
     assert classify_transport_error(exc, output_tokens=1)[0] != "pre_send_transient"
+
+
+def test_typed_nested_transport_errors_have_safe_hints() -> None:
+    import socket
+    import ssl
+
+    from onechat.transport import classify_transport_error
+
+    for cause, hint in (
+        (ssl.SSLCertVerificationError("bad certificate"), "tls_certificate"),
+        (socket.gaierror("DNS failure"), "dns"),
+    ):
+        exc = RuntimeError("Connection error.")
+        exc.__cause__ = cause
+        assert classify_transport_error(exc) == ("pre_send_transient", hint)
