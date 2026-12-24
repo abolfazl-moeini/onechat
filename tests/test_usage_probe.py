@@ -130,3 +130,21 @@ def test_rate_limit_preserves_last_good_after_stale_network_failure(tmp_path) ->
     assert probe.claude(tmp_path).status == "unavailable"
     now[0] += 301
     assert probe.claude(tmp_path) == first
+
+
+def test_probe_handles_http_client_exception_as_unavailable(tmp_path) -> None:
+    import http.client
+
+    from onechat.usage_probe import UsageProbe
+
+    (tmp_path / ".credentials.json").write_text(
+        json.dumps({"claudeAiOauth": {"accessToken": "secret-value"}})
+    )
+
+    def bad_http(*_):
+        raise http.client.BadStatusLine("garbage")
+
+    probe = UsageProbe(fetch=bad_http, clock=lambda: 1000.0)
+    snap = probe.claude(tmp_path)
+    assert snap.status == "unavailable"
+    assert "secret-value" not in repr(snap)

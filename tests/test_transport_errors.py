@@ -98,6 +98,10 @@ def test_local_proxy_refusal_is_pre_send_transient_not_cdp_structural() -> None:
         ("You've hit your session limit", "session_quota"),
         ("runner local error: executable not found", "runner_local"),
         ("401 unauthorized", None),
+        ("TypeError in woocommerce billing webhook handler", None),
+        ("billing_error: your account is inactive", "billing_credits"),
+        ("WordPress plugin build failed after error: " + "x" * 200 + " 401 unauthorized", None),
+        ("MCP server linear returned 401 unauthorized", "plugin_mcp_auth"),
     ],
 )
 def test_cli_failure_text_categories(text, kind) -> None:

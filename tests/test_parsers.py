@@ -615,3 +615,16 @@ def test_codex_cached_tokens_are_not_added_to_totals() -> None:
     }
     usage = parse("codex_jsonl", [json.dumps(event)]).usage
     assert (usage.input_tokens, usage.output_tokens, usage.cache_read_tokens) == (10, 5, 4)
+
+
+def test_model_cost_falls_back_when_cost_usd_camel_is_null() -> None:
+    event = {
+        "type": "result",
+        "result": "ok",
+        "total_cost_usd": 0.9,
+        "modelUsage": {"opus": {"costUSD": None, "cost_usd": 0.25}},
+        "usage": {"input_tokens": 1, "output_tokens": 1},
+    }
+    usage = parse("claude_stream_json", [json.dumps(event)]).usage
+    assert usage.cost_usd == pytest.approx(0.25)
+    assert usage.session_cost_usd == pytest.approx(0.9)

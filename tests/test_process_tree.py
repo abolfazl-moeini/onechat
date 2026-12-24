@@ -122,3 +122,62 @@ def test_cancel_during_initial_snapshot_cleans_up_child(tmp_path) -> None:
                     os.kill(int(pid_file.read_text()), signal.SIGKILL)
 
     asyncio.run(scenario())
+
+
+def test_terminate_group_waits_unreaped_and_falls_back_when_ps_fails() -> None:
+    from onechat.executors.process_tree import ProcessRow
+
+    class FakeProc:
+        def __init__(self) -> None:
+            self.pid = 99999
+            self.returncode: int | None = None
+            self.waited = 0
+
+        async def wait(self) -> int:
+            self.waited += 1
+            self.returncode = -15
+            return -15
+
+    proc = FakeProc()
+    runner = AsyncProcessRunner(process_table_reader=lambda: None)
+    runner._trees[proc.pid] = ("Mon Dec 21 08:25:20 2026", {proc.pid}, {1}, {1})
+
+    async def scenario() -> None:
+        targets = await runner._targets(proc.pid, unreaped=True)
+        assert targets == {proc.pid}
+        await runner._terminate_group(proc)  # type: ignore[arg-type]
+        assert proc.waited >= 1
+        assert proc.returncode == -15
+
+    asyncio.run(scenario())
+    # Verify protected groups stay excluded even when ps returns None.
+    runner2 = AsyncProcessRunner(process_table_reader=lambda: None)
+    runner2._trees[42] = ("Mon Dec 21 08:25:20 2026", {42, 99}, {1}, {1, 99})
+    assert asyncio.run(runner2._targets(42, unreaped=True)) == {42}
+    rows = [ProcessRow(42, 1, 42, "Mon Dec 21 08:25:20 2026")]
+    assert rows[0].pid == 42
+
+
+def test_timeout_terminates_group_exactly_once(tmp_path) -> None:
+    calls = 0
+    runner = AsyncProcessRunner()
+    orig = runner._terminate_group
+
+    async def spy(proc):
+        nonlocal calls
+        calls += 1
+        await orig(proc)
+
+    runner._terminate_group = spy  # type: ignore[method-assign]
+    result = asyncio.run(
+        runner.run(
+            [sys.executable, "-c", "import time; time.sleep(10)"],
+            tmp_path,
+            None,
+            None,
+            1,
+            lambda _: None,
+        )
+    )
+    assert result.timed_out is True
+    assert calls == 1
