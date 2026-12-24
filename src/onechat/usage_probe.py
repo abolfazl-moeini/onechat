@@ -175,6 +175,7 @@ class UsageProbe:
         self._clock = clock
         self._lock = threading.Lock()
         self._cache: dict[tuple[str, str], tuple[PlanQuotaSnapshot, float, float]] = {}
+        self._last_good: dict[tuple[str, str], PlanQuotaSnapshot] = {}
         self._inflight: dict[tuple[str, str], threading.Event] = {}
 
     def codex(self, config_dir: Path, *, force: bool = False) -> PlanQuotaSnapshot:
@@ -201,11 +202,16 @@ class UsageProbe:
             force = False
         try:
             snapshot, code = self._probe(provider, Path(key[1]), now)
-            recent = cached and now - cached[0].checked_at <= 1800
-            if cached and (code == 429 or (code >= 500 and recent)):
-                snapshot = cached[0]
             backoff = now + 300 if code == 429 or code >= 500 else now
             with self._lock:
+                if code == 200:
+                    self._last_good[key] = snapshot
+                elif code in (401, 403):
+                    self._last_good.pop(key, None)
+                else:
+                    good = self._last_good.get(key)
+                    if good and (code == 429 or (code >= 500 and now - good.checked_at <= 1800)):
+                        snapshot = good
                 self._cache[key] = (snapshot, now + 90, backoff)
             return snapshot
         finally:
