@@ -1016,3 +1016,29 @@ def test_resume_cost_uses_persisted_session_delta() -> None:
     costs = [r[0] for r in store.conn.execute("SELECT cost_usd FROM usage ORDER BY id")]
     assert costs == pytest.approx([0.10, 0.15, 0.12])
     store.close()
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "no conversation found",
+        "cannot resume",
+        "invalid session",
+        "session abc expired",
+        "failed to load the thread",
+        "thread abc not found",
+    ],
+)
+def test_stale_session_recognizes_native_failures(message: str) -> None:
+    from onechat.router_helpers import stale_session
+
+    assert stale_session(message)
+
+
+@pytest.mark.parametrize(
+    "message", ["session token not found", "session cookie not found", "session quota exceeded"]
+)
+def test_stale_session_excludes_unrelated_credentials(message: str) -> None:
+    from onechat.router_helpers import stale_session
+
+    assert not stale_session(message)

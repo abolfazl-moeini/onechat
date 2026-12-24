@@ -988,3 +988,16 @@ def test_cli_failure_categories_and_isolated_codex_argv() -> None:
     assert "mcp_servers.posthog.enabled=false" not in argv
     normal, _ = build_argv(CODEX, spec(), _req())
     assert "features.apps=false" not in normal
+
+
+def test_packaged_codex_resume_options_precede_subcommand() -> None:
+    import yaml
+
+    from onechat.executors.cli import build_argv
+
+    path = Path(__file__).resolve().parents[1] / "src/onechat/profiles/codex.yaml"
+    profile = CliProfile(**yaml.safe_load(path.read_text()))
+    argv, _ = build_argv(profile, spec(reasoning_effort="high"), _req(native_session_id="thread"))
+    resume = argv.index("resume")
+    assert all(argv.index(flag) < resume for flag in ("--json", "-m", "--sandbox", "-c"))
+    assert argv[argv.index("thread") + 1 :] == ["Reply with the word PONG"]
