@@ -1,0 +1,116 @@
+"""Offline usage probes use injected HTTP and clocks."""
+
+import json
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+
+
+def test_codex_windows_and_account_identity() -> None:
+    from onechat.usage_probe import parse_codex_usage
+
+    snapshot = parse_codex_usage(
+        {
+            "rate_limit": {
+                "allowed": False,
+                "primary_window": {"used_percent": 90, "reset_at": 2000, "reset_after_seconds": 99},
+            },
+            "additional_rate_limits": [
+                {
+                    "limit_name": "other",
+                    "rate_limit": {
+                        "secondary_window": {"used_percent": 50, "reset_after_seconds": 20}
+                    },
+                }
+            ],
+            "credits": {"unlimited": False, "has_credits": True},
+        },
+        now=1000,
+        account_key=("a@example.com", "acct"),
+    )
+    assert snapshot.blocked and snapshot.has_credits and not snapshot.unlimited
+    assert snapshot.account_key == ("a@example.com", "acct")
+    assert [w.reset_at for w in snapshot.windows] == [2000, 1020]
+
+
+def test_claude_model_specific_limits_do_not_block_all() -> None:
+    from onechat.usage_probe import parse_claude_usage
+
+    snapshot = parse_claude_usage(
+        {"five_hour": {"utilization": 20}, "seven_day_sonnet": {"utilization": 100}}, now=1000
+    )
+    assert not snapshot.blocked
+    assert snapshot.windows[1].applies_to_all is False
+
+
+def test_claude_backoff_force_and_last_good(tmp_path) -> None:
+    from onechat.usage_probe import UsageProbe
+
+    (tmp_path / ".credentials.json").write_text(
+        json.dumps({"claudeAiOauth": {"accessToken": "secret-value", "expiresAt": 9999999999999}})
+    )
+    now = [1000.0]
+    calls = []
+
+    def fetch(url, headers):
+        calls.append(url)
+        assert headers["Authorization"] == "Bearer secret-value"
+        return (200, {"five_hour": {"utilization": 25}}) if len(calls) == 1 else (429, {})
+
+    probe = UsageProbe(fetch=fetch, clock=lambda: now[0])
+    first = probe.claude(tmp_path)
+    now[0] += 100
+    assert probe.claude(tmp_path, force=True) == first
+    assert probe.claude(tmp_path, force=True) == first
+    assert len(calls) == 2
+    now[0] += 301
+    probe.claude(tmp_path, force=True)
+    assert len(calls) == 3
+
+
+def test_codex_probe_status_and_secrets(tmp_path) -> None:
+    from onechat.usage_probe import UsageProbe
+
+    (tmp_path / "auth.json").write_text(
+        json.dumps(
+            {
+                "tokens": {"access_token": "secret-value", "account_id": "account-1"},
+                "email": "a@example.com",
+            }
+        )
+    )
+    seen = []
+
+    def fetch(url, headers):
+        seen.append((url, headers["chatgpt-account-id"]))
+        return 503, {"error": "secret-value"}
+
+    snapshot = UsageProbe(fetch=fetch, clock=lambda: 1000).codex(tmp_path)
+    assert snapshot.status == "unavailable" and "secret-value" not in repr(snapshot)
+    assert seen[0][1] == "account-1"
+    expired = UsageProbe(fetch=lambda *_: (401, {}), clock=lambda: 1000).codex(tmp_path)
+    assert expired.status == "token_expired"
+
+
+def test_claude_singleflight(tmp_path) -> None:
+    from onechat.usage_probe import UsageProbe
+
+    (tmp_path / ".credentials.json").write_text(
+        json.dumps({"claudeAiOauth": {"accessToken": "secret-value", "expiresAt": 9999999999999}})
+    )
+    entered, release = Event(), Event()
+    calls = []
+
+    def fetch(*_):
+        calls.append(1)
+        entered.set()
+        release.wait(3)
+        return 200, {"five_hour": {"utilization": 10}}
+
+    probe = UsageProbe(fetch=fetch, clock=lambda: 1000)
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(probe.claude, tmp_path)
+        assert entered.wait(3)
+        second = pool.submit(probe.claude, tmp_path)
+        release.set()
+        assert first.result() == second.result()
+    assert len(calls) == 1
