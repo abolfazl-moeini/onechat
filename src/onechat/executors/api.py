@@ -23,7 +23,7 @@ import openai
 
 from ..contracts import Event, ExecutorSpec, OnEvent, Stop, TurnRequest, TurnResult, Usage
 from ..quota import parse_retry_after
-from ..redact import redact
+from ..redact import make_diagnostic_redactor
 
 _GROQ_DURATION_RE = re.compile(r"(\d+(?:\.\d+)?)(h|ms|m|s)")  # longest unit first: ms before m
 _UNIT_SECONDS = {"h": 3600.0, "m": 60.0, "s": 1.0, "ms": 0.001}
@@ -91,14 +91,9 @@ class ApiExecutor:
             self._key_snapshots.add(key)
 
     def _make_redactor(self) -> Callable[[str], str]:
-        def _redact_text(text: str) -> str:
-            out = redact(text)
-            for value in self._key_snapshots:
-                if len(value) >= 8:
-                    out = out.replace(value, "[REDACTED]")
-            return out
-
-        return _redact_text
+        return make_diagnostic_redactor(
+            [self.spec.api_key_env] if self.spec.api_key_env else [], self._key_snapshots
+        )
 
     def available(self) -> bool:
         return bool(os.environ.get(self.spec.api_key_env or ""))

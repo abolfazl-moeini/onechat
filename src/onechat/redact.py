@@ -24,7 +24,7 @@ SECRET_RE = re.compile(
     r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"  # JWT
     r")"
 )
-BEARER_RE = re.compile(r"Bearer\s+[A-Za-z0-9._~+/=-]{16,}", re.IGNORECASE)
+BEARER_RE = re.compile(r"Bearer\s+[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE)
 URL_USERINFO_RE = re.compile(r"(?<=://)[^/\s:@]+:[^/\s@]+(?=@)")
 MASK = "[REDACTED]"
 
@@ -56,3 +56,66 @@ def make_redactor(
         return out
 
     return _redact
+
+
+_DIAGNOSTIC_KEYS = (
+    r"proxy-authorization|authorization|set-cookie|cookie|x-api-key|x-auth-token|"
+    r"access_token|accessToken|refresh_token|refreshToken|id_token|idToken|"
+    r"password|passwd|client_secret|clientSecret|api_key|apiKey|apikey|secret|token"
+)
+_QUOTED_VALUE = re.compile(
+    rf"""(?<![A-Za-z0-9_-])("?(?:{_DIAGNOSTIC_KEYS})"?\s*[:=]\s*)"""
+    r"""("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')""",
+    re.IGNORECASE,
+)
+_HEADER_VALUE = re.compile(
+    r"""(?<![A-Za-z0-9_"-])((?:proxy-authorization|authorization|set-cookie|cookie|"""
+    r"""x-api-key|x-auth-token)\s*:\s*)(?!["'])([^\r\n;,]+?)(?=\s+[\w-]+=|[\r\n;,]|$)""",
+    re.IGNORECASE,
+)
+_BARE_VALUE = re.compile(
+    rf"""(?<![A-Za-z0-9_-])((?:{_DIAGNOSTIC_KEYS})\s*[:=]\s*)"""
+    r"""(?!\[REDACTED\])([^\s&;,"'\]}]+)""",
+    re.IGNORECASE,
+)
+_EMAIL = re.compile(
+    r"(?<![\w.+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"
+    r"(?![A-Za-z0-9_.-]|:[^\s]*/)",
+)
+_HOME = re.compile(r"""((?:/Users/|/home/|[A-Za-z]:\\Users\\))([^/\\\s"']+)""", re.I)
+
+
+def _mask_quoted(match: re.Match[str]) -> str:
+    value = match.group(2)
+    if len(value) <= 2:
+        return match.group(0)
+    return match.group(1) + value[0] + MASK + value[0]
+
+
+def _mask_bare(match: re.Match[str]) -> str:
+    value = match.group(2)
+    if len(value) < 8 or value.lower() in {"true", "false", "null"} or value == MASK:
+        return match.group(0)
+    return match.group(1) + MASK
+
+
+def redact_diagnostic(text: str) -> str:
+    """Mask additional secrets in diagnostic messages without changing public text."""
+    out = redact(text)
+    out = _QUOTED_VALUE.sub(_mask_quoted, out)
+    out = _HEADER_VALUE.sub(lambda m: m.group(1) + MASK, out)
+    out = _BARE_VALUE.sub(_mask_bare, out)
+    out = _EMAIL.sub(MASK, out)
+    return _HOME.sub(lambda m: m.group(1) + MASK, out)
+
+
+def make_diagnostic_redactor(
+    api_key_envs: list[str], extra_values: Iterable[str] = ()
+) -> Callable[[str], str]:
+    """Build a diagnostic redactor with configured secret values."""
+    configured = make_redactor(api_key_envs, extra_values)
+
+    def clean(text: str) -> str:
+        return redact_diagnostic(configured(text))
+
+    return clean

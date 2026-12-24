@@ -18,7 +18,7 @@ from pathlib import Path
 from ..config import CliProfile
 from ..contracts import ExecutorSpec, OnEvent, Stop, TurnRequest, TurnResult
 from ..quota import parse_retry_after
-from ..redact import make_redactor
+from ..redact import make_diagnostic_redactor, make_redactor
 from ..selector import is_high_effort_benchmark
 from .parsers import StreamParser
 from .process import ProcessRunner, ProcResult
@@ -176,6 +176,9 @@ class CliExecutor:
         self.profile = profile
         self._runner: ProcessRunner = runner or _default_runner()
         self._which = which
+        self._diagnostic = make_diagnostic_redactor(
+            list(self.spec.env.keys()), extra_values=self.spec.env.values()
+        )
         self._redact = make_redactor(
             list(self.spec.env.keys()), extra_values=self.spec.env.values()
         )
@@ -191,7 +194,7 @@ class CliExecutor:
                 return TurnResult(
                     stop=Stop.ERROR,
                     error="Workdir does not exist or is not a directory: "
-                    + self._redact(str(workdir_path)),
+                    + self._diagnostic(str(workdir_path)),
                     duration_s=_elapsed(start),
                 )
             stream = StreamParser(self.profile.parser)  # unknown parser: honest ERROR (T07)
@@ -220,7 +223,7 @@ class CliExecutor:
             stop = Stop.TIMEOUT if isinstance(exc, TimeoutError) else Stop.ERROR
             return TurnResult(
                 stop=stop,
-                error=self._redact(f"{type(exc).__name__}: {exc}"),
+                error=self._diagnostic(f"{type(exc).__name__}: {exc}"),
                 duration_s=_elapsed(start),
             )
 
@@ -238,7 +241,7 @@ class CliExecutor:
     def _classify(self, proc: ProcResult, parsed, duration: float) -> TurnResult:
         """Order per T07: timeout -> healthy exit -> quota/auth (failure text only)."""
         if proc.timed_out:
-            detail = self._redact(
+            detail = self._diagnostic(
                 " ".join(p for p in (parsed.error, proc.stderr_tail) if p).strip()
             )
             return TurnResult(
@@ -262,7 +265,7 @@ class CliExecutor:
             return TurnResult(
                 stop=Stop.ERROR,
                 text=parsed.text,
-                error=self._redact("no output"),
+                error=self._diagnostic("no output"),
                 native_session_id=parsed.session_id,
                 usage=parsed.usage,
                 duration_s=duration,
@@ -285,13 +288,15 @@ class CliExecutor:
         if is_quota:
             return TurnResult(
                 stop=Stop.QUOTA,
-                error=self._redact(error_text),
+                error=self._diagnostic(error_text),
                 retry_after_s=parse_retry_after(error_text, _utc_now()),
                 **base,
             )
         if any(p.lower() in lowered for p in self.profile.auth_patterns):
-            return TurnResult(stop=Stop.AUTH, error=self._redact(error_text), **base)
-        return TurnResult(stop=Stop.ERROR, error=self._redact(error_text or "no output"), **base)
+            return TurnResult(stop=Stop.AUTH, error=self._diagnostic(error_text), **base)
+        return TurnResult(
+            stop=Stop.ERROR, error=self._diagnostic(error_text or "no output"), **base
+        )
 
 
 def _default_runner() -> ProcessRunner:
