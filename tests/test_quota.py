@@ -691,3 +691,27 @@ def test_explicit_waf_does_not_cool_down(tmp_path) -> None:
     s = spec()
     book.record(s, TurnResult(stop=Stop.ERROR, error_kind="waf_html"), "sess", None)
     assert store.get_cooldown(s.id) is None
+
+
+def test_structural_local_kind_never_multi_hour_cools_api_executor(tmp_path) -> None:
+    from onechat.contracts import TurnResult
+
+    store, book, _ = _book(tmp_path)
+    s = spec(kind="api")
+    book.record(s, TurnResult(stop=Stop.ERROR, error_kind="structural_local"), "sess", None)
+    assert store.get_cooldown(s.id) is None
+    store.close()
+
+
+def test_provider_retry_after_survives_conflicting_transport_kind(tmp_path) -> None:
+    from onechat.contracts import TurnResult
+
+    store, book, clock = _book(tmp_path)
+    s = spec()
+    result = TurnResult(
+        stop=Stop.QUOTA, error_kind="pre_send_transient", retry_after_s=45, error="quota"
+    )
+    book.record(s, result, "sess", None)
+    cd = store.get_cooldown(s.id)
+    assert cd is not None and cd["until_ts"] == clock[0] + 45
+    store.close()

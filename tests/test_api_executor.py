@@ -645,3 +645,70 @@ def test_auth_401_with_503_in_body_stays_auth() -> None:
     exe = ApiExecutor(spec(), client_factory=lambda s: FakeOpenAI([], exc=exc))
     result = asyncio.run(exe.run(req()))
     assert result.stop == Stop.AUTH
+
+
+def test_json_403_mentioning_html_tags_remains_auth_not_waf() -> None:
+    import httpx2
+
+    response = httpx2.Response(
+        403,
+        text='{"error":"cannot use <body> tag"}',
+        request=httpx2.Request("POST", "https://example.com/v1/chat/completions"),
+    )
+    exc = openai.PermissionDeniedError(
+        "forbidden <body>", response=response, body={"error": "cannot use <body> tag"}
+    )
+    exe = ApiExecutor(spec(), client_factory=lambda s: FakeOpenAI([], exc=exc))
+    result = asyncio.run(exe.run(req()))
+    assert result.stop == Stop.AUTH and result.error_kind is None
+
+
+def test_evicted_connection_error_clients_close_promptly_and_timeouts_keep_client() -> None:
+    class CloseTrackingClient:
+        def __init__(self, exc: Exception) -> None:
+            self.exc = exc
+            self.closed = False
+            self.chat = type("Chat", (), {})()
+            self.chat.completions = type("Completions", (), {})()
+            self.chat.completions.create = self._create
+
+        async def _create(self, **kwargs):
+            raise self.exc
+
+        async def close(self) -> None:
+            self.closed = True
+
+    conn_exc = openai.APIConnectionError(request=SimpleNamespace(headers={}))
+    clients: list[CloseTrackingClient] = []
+
+    def factory(s):
+        c = CloseTrackingClient(conn_exc)
+        clients.append(c)
+        return c
+
+    exe = ApiExecutor(spec(), client_factory=factory)
+    timeout_clients: list[CloseTrackingClient] = []
+    timeout_exc = openai.APITimeoutError(request=SimpleNamespace(headers={}))
+
+    def timeout_factory(s):
+        c = CloseTrackingClient(timeout_exc)
+        timeout_clients.append(c)
+        return c
+
+    exe_timeout = ApiExecutor(spec(), client_factory=timeout_factory)
+
+    async def scenario():
+        await exe.run(req())
+        await exe.run(req())
+        await exe.aclose()
+        await exe_timeout.run(req())
+        active = exe_timeout._client
+        await exe_timeout.run(req())
+        kept_same_client = exe_timeout._client is active
+        await exe_timeout.aclose()
+        return active, kept_same_client
+
+    active, kept_same_client = asyncio.run(scenario())
+    assert len(clients) == 2 and all(c.closed for c in clients)
+    assert all(c.closed for c in timeout_clients)
+    assert kept_same_client and active is timeout_clients[0]

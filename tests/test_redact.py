@@ -145,3 +145,23 @@ def test_diagnostic_masks_all_cookie_header_pairs() -> None:
     assert "secret9999" not in set_cookie
     assert "HttpOnly" in set_cookie
     assert redact_diagnostic(set_cookie) == set_cookie
+
+
+def test_diagnostic_set_cookie_comma_folded_values_do_not_leak() -> None:
+    from onechat.redact import redact_diagnostic
+
+    out = redact_diagnostic("Set-Cookie: a=1; Path=/, session2=topsecretvalue123; Secure")
+    assert "topsecretvalue123" not in out
+    assert "Secure" in out
+    assert redact_diagnostic(out) == out
+
+
+def test_diagnostic_masks_medium_short_secret_values_but_keeps_placeholders() -> None:
+    from onechat.redact import redact_diagnostic
+
+    text = 'password="hunter", "secret":"1234", token=hunter7, "apiKey":"abcd"'
+    out = redact_diagnostic(text)
+    for leaked in ("hunter", "1234", "hunter7", "abcd"):
+        assert leaked not in out
+    safe = '{"token":"true","secret":"null","password":"abc"} token=abc'
+    assert redact_diagnostic(safe) == safe

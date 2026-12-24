@@ -50,3 +50,37 @@ def test_explicit_auth_and_quota_statuses_are_not_overridden_by_body_text() -> N
         status_code=429,
         body="status 503",
     ) == ("other", None)
+
+
+def test_explicit_status_403_and_400_ignore_conflicting_body_codes() -> None:
+    from onechat.transport import classify_transport_error
+
+    assert classify_transport_error(
+        RuntimeError("HTTP 403"), status_code=403, body='{"error":"status 407 upstream"}'
+    ) == ("other", None)
+    assert classify_transport_error(
+        RuntimeError("HTTP 400"), status_code=400, body="upstream said HTTP 503"
+    ) == ("other", None)
+
+
+def test_waf_detection_does_not_match_html_words_or_cloudflare_in_plain_text() -> None:
+    from onechat.transport import is_proxy_or_waf_html_error
+
+    assert not is_proxy_or_waf_html_error(403, '{"error":"do not use <body> or <head>"}')
+    assert not is_proxy_or_waf_html_error(503, "upstream cloudflare dns failure")
+    assert is_proxy_or_waf_html_error(403, "<!DOCTYPE html><html><body>Just a moment</body></html>")
+
+
+def test_local_proxy_refusal_is_pre_send_transient_not_cdp_structural() -> None:
+    from onechat.transport import classify_transport_error
+
+    assert classify_transport_error(RuntimeError("connection refused 127.0.0.1:7890")) == (
+        "pre_send_transient",
+        "connection_refused",
+    )
+    assert classify_transport_error(RuntimeError("cannot connect to localhost:7890"))[0] == (
+        "other"
+    )
+    assert classify_transport_error(RuntimeError("connection refused on cdp port 9222"))[0] == (
+        "structural_local"
+    )

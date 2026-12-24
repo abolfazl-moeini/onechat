@@ -941,3 +941,25 @@ def test_cli_stdout_cannot_claim_pre_send_failure() -> None:
     result = asyncio.run(executor(runner).run(_req()))
     assert result.error_kind != "pre_send_transient"
     assert len(runner.calls) == 1
+
+
+def test_cli_proxy_407_uses_proxy_cooldown_not_account_auth(tmp_path: Path) -> None:
+    import time
+
+    from onechat.quota import QuotaBook
+    from onechat.store import Store
+
+    runner = FakeProcessRunner(
+        exit_code=1, stderr_tail="Proxy Authentication Required (unauthorized) HTTP 407"
+    )
+    exe = executor(runner, profile=CODEX)
+    result = asyncio.run(exe.run(_req()))
+    assert result.stop == Stop.ERROR and result.error_kind == "proxy_auth"
+
+    store = Store(tmp_path / "q.db")
+    started = time.time()
+    QuotaBook(store).record(exe.spec, result, "sess", None)
+    cd = store.get_cooldown(exe.spec.id)
+    assert cd is not None and cd["reason"] == "proxy_auth" and cd["strikes"] == 0
+    assert 295 <= cd["until_ts"] - started <= 305
+    store.close()
