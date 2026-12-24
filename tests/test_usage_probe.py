@@ -177,3 +177,12 @@ def test_probe_does_not_leak_global_env_token_across_profiles_by_default(
     snap = probe.claude(profile_b)
     assert snap.status == "token_expired"
     assert calls == []
+
+
+def test_probe_handles_non_mapping_payload_from_fetch(tmp_path) -> None:
+    from onechat.usage_probe import UsageProbe
+
+    (tmp_path / "auth.json").write_text(json.dumps({"tokens": {"access_token": "tok"}}))
+    probe = UsageProbe(fetch=lambda *_: (200, ["unexpected", "list"]), clock=lambda: 100.0)  # type: ignore[arg-type]
+    snap = probe.codex(tmp_path)
+    assert snap.status == "unavailable"

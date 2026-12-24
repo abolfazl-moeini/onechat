@@ -1062,3 +1062,19 @@ def test_stale_session_excludes_unrelated_credentials(message: str) -> None:
     from onechat.router_helpers import stale_session
 
     assert not stale_session(message)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "thread 'main' panicked at src/main.rs: module not found",
+        "thread local variable not found",
+        "thread pool worker failed: module not found",
+    ],
+)
+def test_stale_session_ignores_unrelated_thread_errors(message: str) -> None:
+    from onechat.router_helpers import stale_session
+
+    assert not stale_session(message)
+    assert stale_session("thread abc not found")
+    assert stale_session("thread_id=abc-123 not found")

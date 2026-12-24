@@ -1063,3 +1063,22 @@ def test_reconnecting_error_in_stderr_is_not_dropped_as_noise() -> None:
     assert "reconnecting to proxy" in (res.error or "")
     assert res.error != "no output"
     assert res.error_kind != "structural_local"
+
+
+def test_stderr_quota_not_overridden_by_stdout_context_or_billing_text() -> None:
+    profile = CODEX.model_copy(update={"quota_patterns": ["429 too many requests"]})
+    r1 = FakeProcessRunner(
+        exit_code=1,
+        stderr_tail="HTTP 429 Too Many Requests",
+        lines=["context is too long for this file"],
+    )
+    res1 = asyncio.run(executor(r1, profile=profile).run(_req()))
+    assert res1.stop == Stop.QUOTA and res1.error_kind == "session_quota"
+
+    r2 = FakeProcessRunner(
+        exit_code=1,
+        stderr_tail="rate limit exceeded",
+        lines=["credit balance is too low"],
+    )
+    res2 = asyncio.run(executor(r2, profile=profile).run(_req()))
+    assert res2.stop == Stop.QUOTA

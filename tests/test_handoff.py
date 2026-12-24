@@ -341,3 +341,18 @@ def test_handoff_fence_respects_small_budget() -> None:
     cfg = HandoffConfig(brief_max_chars=500, turn_max_chars=1000)
     brief = handoff_brief(session(), [turn(0, "user", chr(96) * 400)], "", False, cfg)
     assert len(brief) <= 500 and brief.rstrip().endswith("</asf-handoff>")
+
+
+def test_handoff_strips_dcs_apc_c1_cr_and_bel_controls() -> None:
+    from onechat.handoff import _clean_terminal
+
+    raw = (
+        "start\x1bP1;2|sixeldata\x1b\\"
+        "mid\x1b_payload\x1b\\tail"
+        "\x9b2Jclear\roverwrite\x07bell\nnext\tkept"
+    )
+    cleaned = _clean_terminal(raw)
+    assert "\x1b" not in cleaned and "\x9b" not in cleaned
+    assert "\r" not in cleaned and "\x07" not in cleaned
+    assert "\n" in cleaned and "\t" in cleaned and "next" in cleaned and "start" in cleaned
+    assert "sixeldata" not in cleaned and "payload" not in cleaned
