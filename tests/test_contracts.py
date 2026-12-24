@@ -128,3 +128,21 @@ def test_spend_summary_model_and_usage_cost_fields() -> None:
     assert s.total_usd == 0.0 and s.unpriced_calls == 0
     u = Usage(cost_status="reported", provider_record_id="r-1")
     assert u.cost_status == "reported" and u.provider_record_id == "r-1"
+
+
+def test_is_same_model_rules() -> None:
+    from onechat.model_match import is_same_model
+
+    assert is_same_model("claude-sonnet-4-5", "claude-sonnet-4-5-20250929") is True
+    assert is_same_model("anthropic/claude-sonnet-4-5", "claude-sonnet-4-5") is True
+    assert is_same_model("gemini-2.5-pro", "gemini-2.5-flash") is False
+    assert is_same_model("qwen-30b", "qwen-7b") is False
+    assert is_same_model("gpt-5", "gpt-5-mini") is False
+
+
+def test_sanitize_served_model_rejects_control_chars_placeholders_and_long() -> None:
+    from onechat.model_match import sanitize_served_model
+
+    for bad in ("\n", "unknown", "a" * 257, "", None, 123, "x\x07y"):
+        assert sanitize_served_model(bad) is None
+    assert sanitize_served_model("  claude-x-1 ") == "claude-x-1"

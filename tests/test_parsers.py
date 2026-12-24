@@ -628,3 +628,14 @@ def test_model_cost_falls_back_when_cost_usd_camel_is_null() -> None:
     usage = parse("claude_stream_json", [json.dumps(event)]).usage
     assert usage.cost_usd == pytest.approx(0.25)
     assert usage.session_cost_usd == pytest.approx(0.9)
+
+
+def test_cc_parser_extracts_served_model_from_system_init() -> None:
+    lines = [
+        json.dumps(
+            {"type": "system", "subtype": "init", "session_id": "s1", "model": "claude-served-9"}
+        ),
+        json.dumps({"type": "result", "subtype": "success", "result": "PONG"}),
+    ]
+    parsed = parse("claude_stream_json", lines)
+    assert parsed.model == "claude-served-9"

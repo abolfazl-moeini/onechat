@@ -1134,3 +1134,14 @@ def test_need_isolate_plugins_propagates_and_claude_retries_plugin_auth() -> Non
     assert b.requests[0].isolate_plugins is True
     store.close()
     store2.close()
+
+
+def test_router_reply_carries_served_model_and_family() -> None:
+    spec = cli_spec("a", family="anthropic")
+    ex = FakeExecutor(spec, [TurnResult(stop=Stop.DONE, text="hi", served_model="claude-real-2")])
+    router, store, _ = make_router({"a": ex})
+    setup_session(store)
+    reply = asyncio.run(router.turn("s1", "q", need_any(executor_id="a", allow_fallback=False)))
+    assert reply.served_model == "claude-real-2"
+    assert reply.family == "anthropic"
+    store.close()

@@ -769,3 +769,28 @@ def test_api_executor_content_filter_returns_error() -> None:
     result = asyncio.run(exe.run(req()))
     assert result.stop == Stop.ERROR
     assert "content_filter" in (result.error or "")
+
+
+def test_api_executor_preserves_served_model_and_never_falls_back_to_requested() -> None:
+    r1 = asyncio.run(
+        ApiExecutor(
+            spec(model="A"),
+            client_factory=lambda s: FakeOpenAI([_rich_chunk("ok", None, model="B")]),
+        ).run(req())
+    )
+    assert r1.served_model == "B" and r1.served_model_reason is None
+
+    r2 = asyncio.run(
+        ApiExecutor(spec(model="A"), client_factory=lambda s: FakeOpenAI([_rich_chunk("ok")])).run(
+            req()
+        )
+    )
+    assert r2.served_model is None and r2.served_model_reason == "not_reported"
+
+    import httpx2
+
+    exc = openai.APIConnectionError(request=httpx2.Request("POST", "https://api.example.com/v1"))
+    r3 = asyncio.run(
+        ApiExecutor(spec(model="A"), client_factory=lambda s: FakeOpenAI([], exc=exc)).run(req())
+    )
+    assert r3.served_model is None and r3.served_model_reason == "no_model_call"
