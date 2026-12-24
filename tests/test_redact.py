@@ -62,3 +62,61 @@ def test_make_redactor_ignores_short_env_values(monkeypatch) -> None:
     monkeypatch.setenv("ASF_TINY", "1")
     make = make_redactor(["ASF_TINY"])
     assert make("v1 and 1") == "v1 and 1"
+
+
+def test_diagnostic_redaction_preserves_public_text() -> None:
+    from onechat.redact import redact_diagnostic
+
+    text = 'password="abc123456" "token": true max_tokens=4000 alice@example.com /Users/alice/work'
+    assert redact(text) == text
+    assert redact_diagnostic(text) != text
+    assert redact("Bearer abcdefghijkl") == "Bearer [REDACTED]"
+
+
+def test_diagnostic_headers_and_values() -> None:
+    from onechat.redact import redact_diagnostic
+
+    for name in (
+        "proxy-authorization",
+        "authorization",
+        "set-cookie",
+        "cookie",
+        "x-api-key",
+        "x-auth-token",
+    ):
+        text = f'{name}: "secretvalue123"; status=502'
+        out = redact_diagnostic(text)
+        assert "secretvalue123" not in out
+        assert "status=502" in out
+        assert redact_diagnostic(out) == out
+    for text in (
+        '{"accessToken":"secretvalue123"}',
+        "token=secretvalue123&x=1",
+        r'{"password":"secretvalue123\"suffix"}',
+    ):
+        assert "secretvalue123" not in redact_diagnostic(text)
+        assert redact_diagnostic(redact_diagnostic(text)) == redact_diagnostic(text)
+
+
+def test_diagnostic_false_positives_and_paths() -> None:
+    from onechat.redact import redact_diagnostic
+
+    safe = (
+        "pkg@1.2.3 git@github.com:org/repo.git session_id=abcdefgh max_tokens=4000 "
+        "max-tokens: 100 token_count=12 task_token=abcdefgh token: null token: true token=abc"
+    )
+    assert redact_diagnostic(safe) == safe
+    out = redact_diagnostic(
+        "سلام alice@example.com /Users/alice/work /home/bob/work C:\\Users\\Admin\\work"
+    )
+    assert "alice@example.com" not in out
+    assert "/Users/alice/" not in out and "/home/bob/" not in out
+    assert "Admin" not in out
+
+
+def test_diagnostic_configured_secrets(monkeypatch) -> None:
+    from onechat.redact import make_diagnostic_redactor
+
+    monkeypatch.setenv("ONECHAT_TEST_SECRET", "configured-secret-value")
+    clean = make_diagnostic_redactor(["ONECHAT_TEST_SECRET"], ["inline-secret-value"])
+    assert clean("configured-secret-value inline-secret-value") == "[REDACTED] [REDACTED]"
