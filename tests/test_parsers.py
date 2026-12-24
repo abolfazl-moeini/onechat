@@ -543,3 +543,41 @@ def test_agy_missing_conversation_id_stays_none() -> None:
     for result in ({"response": "x"}, {"conversation_id": "", "response": "x"}):
         parsed = parse("agy_stream_json", [json.dumps({"event": "result", "result": result})])
         assert parsed.session_id is None
+
+
+def test_cc_error_subtypes_and_short_failure_results() -> None:
+    for result in (
+        {"type": "result", "subtype": "error_max_turns", "result": "Reached max turns"},
+        {
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "result": "You've hit your session limit · resets 7:10pm (America/Los_Angeles)",
+        },
+    ):
+        parsed = parse("claude_stream_json", [json.dumps(result)])
+        assert parsed.error and not parsed.text
+    text = "A discussion of 401 unauthorized and rate limit errors. " * 30
+    parsed = parse("claude_stream_json", [json.dumps({"type": "result", "result": text})])
+    assert parsed.error is None and parsed.text == text
+
+
+def test_cc_child_events_do_not_steal_parent_session_or_usage() -> None:
+    events = [
+        {
+            "type": "system",
+            "subtype": "task_started",
+            "session_id": "child",
+            "parent_tool_use_id": "tool_1",
+        },
+        {
+            "type": "assistant",
+            "parent_tool_use_id": "tool_1",
+            "session_id": "child",
+            "message": {"content": [{"type": "text", "text": "child text"}]},
+        },
+        {"type": "system", "subtype": "init", "session_id": "main"},
+        {"type": "result", "subtype": "success", "session_id": "main", "result": "parent"},
+    ]
+    parsed = parse("claude_stream_json", [json.dumps(e) for e in events])
+    assert parsed.session_id == "main" and parsed.text == "parent"
