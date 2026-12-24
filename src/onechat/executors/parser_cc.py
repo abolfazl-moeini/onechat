@@ -7,6 +7,8 @@ yet — compat.md §1 marks gemini turn-level shapes unverified).
 
 from __future__ import annotations
 
+import re
+
 from ..contracts import Event, Usage
 from .parser_formats import Parsed, _cc_usage, _dict_or, _safe_int, _safe_json, _tool_target
 
@@ -16,6 +18,18 @@ def _error_text(data: dict) -> str:
     if isinstance(err, dict):
         return str(err.get("message") or err.get("type") or "gemini error")
     return str(err or data.get("message") or data.get("content") or "gemini error")
+
+
+_SHORT_FAILURE = re.compile(
+    r"you've hit your|hit your (?:session|weekly|opus) limit|failed to authenticate|"
+    r"credit balance is too low|out of credits|prompt is too long|"
+    r"rate limit exceeded|invalid transport in mcp_servers",
+    re.I,
+)
+
+
+def _short_failure(text: str) -> bool:
+    return bool(text and len(text) <= 300 and "\n" not in text and _SHORT_FAILURE.search(text))
 
 
 class CCFamily:
@@ -37,10 +51,13 @@ class CCFamily:
         return self.events[before:]
 
     def _dispatch(self, data: dict) -> None:
-        session = data.get("session_id")
-        if session and self.session_id is None:
-            self.session_id = str(session)
+        if data.get("parent_tool_use_id"):
+            return
         kind = data.get("type")
+        session = data.get("session_id")
+        parent_init = kind != "system" or data.get("subtype") == "init"
+        if session and self.session_id is None and parent_init:
+            self.session_id = str(session)
         if kind == "assistant":
             self._assistant(data)
         elif kind == "result":
@@ -102,10 +119,14 @@ class CCFamily:
             self._stats(stats)
         else:
             self.usage = _cc_usage(data)
-        if data.get("is_error") or data.get("subtype") == "error_during_execution":
+        result_text = str(data.get("result") or "")
+        if (
+            data.get("is_error")
+            or str(data.get("subtype") or "").lower().startswith("error")
+            or _short_failure(result_text)
+        ):
             self._result_error(data)
             return
-        result_text = str(data.get("result") or "")
         if not result_text:
             return
         joined = "\n".join(t for t in self.texts if t)

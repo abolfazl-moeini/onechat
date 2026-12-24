@@ -41,3 +41,9 @@ flags were read from the local `--help` output but no live end-to-end capture ex
   failures before matching authentication or quota patterns. Inactivity timeouts retain
   the timeout policy. CLI execution does not retry automatically.
 - These behaviors are covered by offline tests. Live provider behavior was not verified.
+
+## Claude-family parser
+
+Error subtypes and short recognized failure results are treated as errors. Child events
+cannot replace the parent session or contribute parent text and usage. Existing captured
+Claude, Qwen, and Gemini fixtures are covered by the offline parser suite.
