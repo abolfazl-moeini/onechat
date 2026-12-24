@@ -1001,3 +1001,32 @@ def test_packaged_codex_resume_options_precede_subcommand() -> None:
     resume = argv.index("resume")
     assert all(argv.index(flag) < resume for flag in ("--json", "-m", "--sandbox", "-c"))
     assert argv[argv.index("thread") + 1 :] == ["Reply with the word PONG"]
+
+
+def test_codex_large_prompt_uses_verified_stdin() -> None:
+    import yaml
+
+    from onechat.executors.cli import build_argv
+
+    path = Path(__file__).resolve().parents[1] / "src/onechat/profiles/codex.yaml"
+    profile = CliProfile(**yaml.safe_load(path.read_text()))
+    prompt = "x" * (128 * 1024 + 1)
+    argv, stdin = build_argv(profile, spec(), _req(prompt=prompt))
+    assert stdin == prompt and prompt not in argv
+    _, small = build_argv(profile, spec(), _req(prompt="small"))
+    assert small is None
+
+
+def test_claude_plugin_isolation_is_opt_in() -> None:
+    import yaml
+
+    path = Path(__file__).resolve().parents[1] / "src/onechat/profiles/claude.yaml"
+    profile = CliProfile(**yaml.safe_load(path.read_text()))
+    runner = FakeProcessRunner(exit_code=1)
+    exe = executor(runner, profile=profile)
+    asyncio.run(exe.run(_req(isolate_plugins=True)))
+    assert "--strict-mcp-config" in runner.calls[0]["argv"]
+    assert runner.calls[0]["env"]["ENABLE_CLAUDEAI_MCP_SERVERS"] == "false"
+    normal = FakeProcessRunner(exit_code=1)
+    asyncio.run(executor(normal, profile=profile).run(_req()))
+    assert "--strict-mcp-config" not in normal.calls[0]["argv"]
