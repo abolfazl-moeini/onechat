@@ -285,7 +285,7 @@ class CliExecutor:
         if any(pattern.lower() in lowered for pattern in self.profile.unavailable_patterns):
             return "structural_local"
         kind, _ = classify_transport_error(RuntimeError(error_text))
-        return kind if kind in ("waf_html", "structural_local") else None
+        return kind if kind in ("waf_html", "structural_local", "proxy_auth") else None
 
     def _classify_failure(self, proc: ProcResult, parsed, duration: float) -> TurnResult:
         stdout_tail = "\n".join(proc.stdout_lines[-50:])[-8000:]

@@ -24,7 +24,7 @@ _STATUS = re.compile(
     r"\berror code:\s*)(403|407|502|503|504)\b",
     re.I,
 )
-_LOCAL = ("127.0.0.1", "localhost", "cdp", "remote debugging", "not running")
+_LOCAL = ("cdp", "remote debugging", "not running")
 _CONNECT = ("connection refused", "cannot connect", "connect error")
 
 
@@ -44,12 +44,24 @@ def is_proxy_or_waf_html_error(status_code: int | None, body: str) -> bool:
     """Recognize HTML proxy challenges while leaving JSON authentication errors intact."""
     if status_code not in (403, 407, 502, 503, 504):
         return False
-    lowered = body.lower()
-    html = any(marker in lowered for marker in ("<!doctype html", "<html", "<head", "<body"))
-    cloudflare = any(
-        marker in lowered for marker in ("cloudflare", "just a moment", "attention required")
+    stripped = body.lstrip()
+    if not stripped or stripped.startswith(("{", "[")):
+        return False
+    lowered = stripped.lower()
+    html = "<!doctype html" in lowered or re.search(r"<html[\s>]", lowered) is not None
+    challenge = (
+        any(
+            marker in lowered
+            for marker in ("just a moment", "cf-browser-verification", "challenge-platform")
+        )
+        and "<" in stripped
     )
-    return html or cloudflare
+    return html or challenge
+
+
+def _inferred_status(chain: str, body: str) -> int | None:
+    match = _STATUS.search(chain + "\n" + body)
+    return int(match.group(1)) if match else None
 
 
 def classify_transport_error(
@@ -65,23 +77,17 @@ def classify_transport_error(
         return "other", None
     chain = extract_exception_chain(exc)
     lowered = chain.lower()
-    statuses = {int(match) for match in _STATUS.findall(chain + "\n" + body)}
-    if status_code is not None:
-        statuses.add(status_code)
-    if 407 in statuses or "proxy authentication required" in lowered:
+    observed = status_code if status_code is not None else _inferred_status(chain, body)
+    if observed == 407 or (status_code is None and "proxy authentication required" in lowered):
         return "proxy_auth", "proxy_authentication"
-    match = _STATUS.search(chain + "\n" + body)
-    observed_status = (
-        status_code if status_code is not None else int(match.group(1)) if match else None
-    )
-    if is_proxy_or_waf_html_error(observed_status, body or chain):
+    if is_proxy_or_waf_html_error(observed, body or chain):
         return "waf_html", "proxy_or_waf"
     if any(word in lowered for word in _CONNECT) and any(word in lowered for word in _LOCAL):
         return "structural_local", "local_connection"
     transport = _connection_hint(exc, lowered)
     if transport and not text and output_tokens == 0:
         return "pre_send_transient", transport
-    if statuses & {502, 503, 504} or "unexpected eof" in lowered:
+    if observed in (502, 503, 504) or "unexpected eof" in lowered:
         return "retryable_transport", "upstream_transport"
     return "other", None
 

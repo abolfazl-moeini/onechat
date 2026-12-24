@@ -72,9 +72,7 @@ _COOKIE_HEADER = re.compile(
     r"""(?<![A-Za-z0-9_"-])((?:set-)?cookie\s*:\s*)(?!["'])([^\r\n]+)""",
     re.IGNORECASE,
 )
-_SET_COOKIE_ATTRS = frozenset(
-    {"httponly", "secure", "path", "domain", "samesite", "expires", "max-age", "partitioned"}
-)
+_COOKIE_FLAG_ATTRS = frozenset({"httponly", "secure", "partitioned"})
 _DIAG_STATUS_RE = re.compile(r"^status=\d{3}$", re.IGNORECASE)
 _HEADER_VALUE = re.compile(
     r"""(?<![A-Za-z0-9_"-])((?:proxy-authorization|authorization|set-cookie|cookie|"""
@@ -104,14 +102,15 @@ def _mask_quoted(match: re.Match[str]) -> str:
         "x-api-key",
         "x-auth-token",
     }
-    if len(value) <= 2 or (len(value[1:-1]) < 8 and key not in headers):
+    inner = value[1:-1]
+    if key not in headers and (len(inner) < 4 or inner.lower() in {"true", "false", "null"}):
         return match.group(0)
     return match.group(1) + value[0] + MASK + value[0]
 
 
 def _mask_bare(match: re.Match[str]) -> str:
     value = match.group(2)
-    if len(value) < 8 or value.lower() in {"true", "false", "null"} or value == MASK:
+    if len(value) < 4 or value.lower() in {"true", "false", "null"} or value == MASK:
         return match.group(0)
     return match.group(1) + MASK
 
@@ -128,7 +127,7 @@ def _mask_cookie_header(match: re.Match[str]) -> str:
             not stripped
             or stripped == MASK
             or _DIAG_STATUS_RE.match(stripped) is not None
-            or (is_set_cookie and idx > 0 and key in _SET_COOKIE_ATTRS)
+            or (is_set_cookie and idx > 0 and "=" not in stripped and key in _COOKIE_FLAG_ATTRS)
         )
         out_parts.append(part if keep else f"{lead}{MASK}")
     return prefix + ";".join(out_parts)

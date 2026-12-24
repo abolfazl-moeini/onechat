@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import email.utils
 import hashlib
+import inspect
 import math
 import os
 import re
@@ -155,8 +156,13 @@ class ApiExecutor:
         usage: Usage | None = None,
     ) -> TurnResult:
         """Classify raw diagnostics before redacting the returned error."""
-        if isinstance(exc, openai.APIConnectionError) and self._client is not None:
-            self._stale_clients.append(self._client)
+        if (
+            isinstance(exc, openai.APIConnectionError)
+            and not isinstance(exc, openai.APITimeoutError)
+            and not text
+            and self._client is not None
+        ):
+            self._retire_client(self._client)
             self._client = None
         if isinstance(exc, openai.APITimeoutError):
             result = self._timeout(exc, start, text=text, usage=usage)
@@ -265,6 +271,32 @@ class ApiExecutor:
         out_rate = self.spec.output_cost_per_m or 0.0
         return input_tokens / 1e6 * in_rate + output_tokens / 1e6 * out_rate
 
+    def _retire_client(self, client: object) -> None:
+        """Close an evicted HTTP client promptly instead of retaining open pools."""
+        close = getattr(client, "close", None)
+        if close is None:
+            return
+        try:
+            res = close()  # type: ignore[operator]
+        except Exception:  # noqa: BLE001 - cleanup never masks a backend failure
+            return
+        if not inspect.isawaitable(res):
+            return
+
+        async def _drain() -> None:
+            with contextlib.suppress(Exception):
+                await res
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            asyncio.run(_drain())
+            return
+        tasks: set[asyncio.Task[None]] = self.__dict__.setdefault("_closing_tasks", set())
+        task = loop.create_task(_drain())
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+
     async def aclose(self) -> None:
         clients = (
             [self._client, *self._stale_clients] if self._client else list(self._stale_clients)
@@ -277,6 +309,9 @@ class ApiExecutor:
                     res = client.close()  # type: ignore[attr-defined]
                     if asyncio.iscoroutine(res):
                         await res
+        pending = list(getattr(self, "_closing_tasks", ()))
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
     def _quota(
         self, exc: Exception, start: float, text: str = "", usage: Usage | None = None

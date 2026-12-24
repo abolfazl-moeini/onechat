@@ -29,10 +29,15 @@ flags were read from the local `--help` output but no live end-to-end capture ex
 - Diagnostic errors additionally mask configured secrets, sensitive headers and values,
   email addresses, and home-directory usernames. Public text retains the existing
   conservative redaction rules.
-- API transport failures expose optional error categories and hints. Proxy authentication
-  uses the configurable 300-second cooldown without increasing strikes. HTML proxy or
-  WAF responses and pre-send transient failures do not set cooldowns.
-- CLI classification checks parsed errors and stderr for WAF responses and local desktop
+- API transport failures expose optional error categories and hints. An explicit HTTP
+  response status takes precedence over status codes quoted in error bodies. Proxy
+  authentication uses the configurable 300-second cooldown without increasing strikes.
+  HTML proxy or WAF responses (requiring HTML document/challenge markers, not bare words
+  or tag names inside JSON text) and pre-send transient failures set no cooldown. Evicted
+  API clients after pre-send connection errors are closed promptly; provider timeouts keep
+  the active client. Loopback addresses alone do not mark a proxy failure as CDP-structural.
+- CLI classification checks parsed errors and stderr for WAF responses, proxy 407 auth
+  failures (using the proxy cooldown rather than 24h account auth), and local desktop
   failures before matching authentication or quota patterns. Inactivity timeouts retain
   the timeout policy. CLI execution does not retry automatically.
 - These behaviors are covered by offline tests. Live provider behavior was not verified.
