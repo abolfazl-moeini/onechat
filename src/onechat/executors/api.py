@@ -169,7 +169,7 @@ class ApiExecutor:
         kind, hint = classify_transport_error(
             exc,
             status_code=getattr(exc, "status_code", None),
-            body=str(getattr(exc, "body", "") or ""),
+            body=_error_body(exc),
             text=text,
             output_tokens=usage.output_tokens if usage else 0,
         )
@@ -335,6 +335,20 @@ class ApiExecutor:
             usage=usage or Usage(),
             duration_s=_elapsed(start),
         )
+
+
+def _error_body(exc: Exception) -> str:
+    raw = getattr(exc, "body", None)
+    if raw is not None and str(raw).strip():
+        return str(raw)
+    response = getattr(exc, "response", None)
+    if response is None:
+        return ""
+    with contextlib.suppress(Exception):
+        text = getattr(response, "text", "")
+        if isinstance(text, str):
+            return text
+    return ""
 
 
 def _elapsed(start: float) -> float:

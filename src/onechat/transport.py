@@ -61,6 +61,8 @@ def classify_transport_error(
     output_tokens: int = 0,
 ) -> tuple[ErrorKind, str | None]:
     """Return a stable category and a non-secret hint for a failed transport."""
+    if status_code in (401, 429):
+        return "other", None
     chain = extract_exception_chain(exc)
     lowered = chain.lower()
     statuses = {int(match) for match in _STATUS.findall(chain + "\n" + body)}

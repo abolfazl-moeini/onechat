@@ -68,6 +68,14 @@ _QUOTED_VALUE = re.compile(
     r"""("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')""",
     re.IGNORECASE,
 )
+_COOKIE_HEADER = re.compile(
+    r"""(?<![A-Za-z0-9_"-])((?:set-)?cookie\s*:\s*)(?!["'])([^\r\n]+)""",
+    re.IGNORECASE,
+)
+_SET_COOKIE_ATTRS = frozenset(
+    {"httponly", "secure", "path", "domain", "samesite", "expires", "max-age", "partitioned"}
+)
+_DIAG_STATUS_RE = re.compile(r"^status=\d{3}$", re.IGNORECASE)
 _HEADER_VALUE = re.compile(
     r"""(?<![A-Za-z0-9_"-])((?:proxy-authorization|authorization|set-cookie|cookie|"""
     r"""x-api-key|x-auth-token)\s*:\s*)(?!["'])([^\r\n;,]+?)(?=\s+[\w-]+=|[\r\n;,]|$)""",
@@ -108,10 +116,29 @@ def _mask_bare(match: re.Match[str]) -> str:
     return match.group(1) + MASK
 
 
+def _mask_cookie_header(match: re.Match[str]) -> str:
+    prefix, raw = match.group(1), match.group(2)
+    is_set_cookie = prefix.lower().startswith("set-cookie")
+    out_parts: list[str] = []
+    for idx, part in enumerate(raw.split(";")):
+        stripped = part.strip()
+        lead = part[: len(part) - len(part.lstrip())]
+        key = stripped.split("=", 1)[0].strip().lower()
+        keep = (
+            not stripped
+            or stripped == MASK
+            or _DIAG_STATUS_RE.match(stripped) is not None
+            or (is_set_cookie and idx > 0 and key in _SET_COOKIE_ATTRS)
+        )
+        out_parts.append(part if keep else f"{lead}{MASK}")
+    return prefix + ";".join(out_parts)
+
+
 def redact_diagnostic(text: str) -> str:
     """Mask additional secrets in diagnostic messages without changing public text."""
     out = redact(text)
     out = _QUOTED_VALUE.sub(_mask_quoted, out)
+    out = _COOKIE_HEADER.sub(_mask_cookie_header, out)
     out = _HEADER_VALUE.sub(lambda m: m.group(1) + MASK, out)
     out = _BARE_VALUE.sub(_mask_bare, out)
     out = _EMAIL.sub(MASK, out)
