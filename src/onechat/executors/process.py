@@ -297,9 +297,7 @@ class AsyncProcessRunner:
             return set()
         start, known, pids, groups = state
         if rows is None:
-            if unreaped or start is None:
-                return {group for group in ({pid} | known) if group > 1 and group not in groups}
-            return set()
+            return {group for group in ({pid} | known) if group > 1 and group not in groups}
         return collect_signal_targets(pid, rows, known, pids, groups, root_start=start)
 
     async def _terminate_untracked(self, proc: asyncio.subprocess.Process) -> None:
@@ -326,8 +324,8 @@ class AsyncProcessRunner:
         if targets:
             await asyncio.sleep(0.2)
             unreaped = getattr(proc, "returncode", None) is None
-            targets = await self._targets(proc.pid, unreaped=unreaped)
-            for group in targets:
+            second = await self._targets(proc.pid, unreaped=unreaped)
+            for group in targets | second:
                 with contextlib.suppress(ProcessLookupError, PermissionError):
                     os.killpg(group, signal.SIGKILL)
         if getattr(proc, "returncode", None) is None:

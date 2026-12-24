@@ -312,8 +312,8 @@ class CliExecutor:
             else None
         )
 
-    def _failure_message(self, proc: ProcResult, parsed) -> str:
-        lines = []
+    def _failure_sources(self, proc: ProcResult, parsed) -> list[str]:
+        sources = [part for part in (parsed.error, proc.stderr_tail) if part and part.strip()]
         for line in proc.stdout_lines[-50:]:
             try:
                 event = json.loads(line)
@@ -321,9 +321,16 @@ class CliExecutor:
                 event = None
             if isinstance(event, dict) and event.get("type") == "system":
                 continue
-            lines.append(line)
-        tail = "\n".join(lines)[-8000:]
-        return " ".join(part for part in (parsed.error, proc.stderr_tail, tail) if part)
+            if line.strip():
+                sources.append(line)
+        return sources
+
+    def _classify_cli_kind(self, sources: list[str]) -> ErrorKind | None:
+        for source in sources:
+            kind = classify_cli_failure_text(source)
+            if kind is not None:
+                return kind
+        return None
 
     def _classify_failure(self, proc: ProcResult, parsed, duration: float) -> TurnResult:
         stdout_tail = "\n".join(proc.stdout_lines[-50:])[-8000:]
@@ -331,7 +338,8 @@ class CliExecutor:
             part for part in (parsed.error, proc.stderr_tail, stdout_tail) if part
         ).strip()
         lowered = error_text.lower()
-        diagnostic = " ".join(part for part in (parsed.error, proc.stderr_tail) if part)
+        diagnostic = " ".join(part for part in (parsed.error, proc.stderr_tail) if part).strip()
+        diag_lower = diagnostic.lower()
         kind = self._failure_kind(diagnostic)
         native = parsed.session_id
         base = dict(
@@ -341,7 +349,27 @@ class CliExecutor:
             return TurnResult(
                 stop=Stop.ERROR, error_kind=kind, error=self._diagnostic(error_text), **base
             )
-        kind = classify_cli_failure_text(self._failure_message(proc, parsed))
+        diag_kind = self._classify_cli_kind(
+            [part for part in (parsed.error, proc.stderr_tail) if part and part.strip()]
+        )
+        if diag_kind in ("context_overflow", "billing_credits", "plugin_mcp_auth", "runner_local"):
+            return TurnResult(
+                stop=Stop.ERROR, error_kind=diag_kind, error=self._diagnostic(error_text), **base
+            )
+        if diag_kind == "session_quota":
+            return TurnResult(
+                stop=Stop.QUOTA,
+                error_kind="session_quota",
+                error=self._diagnostic(error_text),
+                retry_after_s=parse_retry_after(diagnostic, _utc_now())
+                or parse_retry_after(error_text, _utc_now()),
+                **base,
+            )
+        if any(p.lower() in diag_lower for p in self.profile.auth_patterns):
+            return TurnResult(
+                stop=Stop.AUTH, error_kind="other", error=self._diagnostic(error_text), **base
+            )
+        kind = self._classify_cli_kind(self._failure_sources(proc, parsed))
         if kind in ("context_overflow", "billing_credits", "plugin_mcp_auth", "runner_local"):
             return TurnResult(
                 stop=Stop.ERROR, error_kind=kind, error=self._diagnostic(error_text), **base

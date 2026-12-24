@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 CODEX_URL = "https://chatgpt.com/backend-api/wham/usage"
 CLAUDE_URL = "https://api.anthropic.com/api/oauth/usage"
@@ -84,7 +84,8 @@ def parse_codex_usage(
 ) -> PlanQuotaSnapshot:
     limits = _mapping(data.get("rate_limit"))
     windows = _codex_windows(limits, "", now)
-    for extra in data.get("additional_rate_limits") or []:
+    raw_extras = data.get("additional_rate_limits")
+    for extra in raw_extras if isinstance(raw_extras, list) else ():
         extra = _mapping(extra)
         name = str(extra.get("limit_name") or "additional")
         windows.extend(_codex_windows(_mapping(extra.get("rate_limit")), name + ":", now))
@@ -171,18 +172,27 @@ def _epoch_seconds(value: object) -> float | None:
 class UsageProbe:
     """Explicit, read-only probes. Credentials never appear in snapshots or errors."""
 
-    def __init__(self, fetch: Fetch = _fetch, clock: Callable[[], float] = time.time) -> None:
+    def __init__(
+        self,
+        fetch: Fetch = _fetch,
+        clock: Callable[[], float] = time.time,
+        *,
+        allow_env_token: bool = False,
+    ) -> None:
         self._fetch = fetch
         self._clock = clock
+        self._allow_env_token = allow_env_token
         self._lock = threading.Lock()
         self._cache: dict[tuple[str, str], tuple[PlanQuotaSnapshot, float, float]] = {}
         self._last_good: dict[tuple[str, str], PlanQuotaSnapshot] = {}
         self._inflight: dict[tuple[str, str], threading.Event] = {}
 
     def codex(self, config_dir: Path, *, force: bool = False) -> PlanQuotaSnapshot:
+        """Read-only synchronous probe; wrap with asyncio.to_thread in async callers."""
         return self._cached("codex", config_dir, force)
 
     def claude(self, config_dir: Path, *, force: bool = False) -> PlanQuotaSnapshot:
+        """Read-only synchronous probe; wrap with asyncio.to_thread in async callers."""
         return self._cached("claude", config_dir, force)
 
     def _cached(self, provider: str, path: Path, force: bool) -> PlanQuotaSnapshot:
@@ -199,7 +209,10 @@ class UsageProbe:
                 if waiting is None:
                     event = self._inflight[key] = threading.Event()
                     break
-            waiting.wait()
+            if not waiting.wait(timeout=15.0):
+                return PlanQuotaSnapshot(
+                    provider=provider, status="unavailable", checked_at=self._clock()
+                )
             force = False
         try:
             snapshot, code = self._probe(provider, Path(key[1]), now)
@@ -234,14 +247,11 @@ class UsageProbe:
             url = CODEX_URL
         else:
             data = _mapping(_credentials(path / ".credentials.json").get("claudeAiOauth"))
-            token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") or data.get("accessToken")
+            env_token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") if self._allow_env_token else None
+            token = env_token or data.get("accessToken")
             expires = _epoch_seconds(data.get("expiresAt"))
             refresh_expires = _epoch_seconds(data.get("refreshTokenExpiresAt"))
-            if (
-                expires is not None
-                and expires <= now
-                and not os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")
-            ):
+            if expires is not None and expires <= now and not env_token:
                 status = (
                     "token_stale" if refresh_expires and refresh_expires > now else "token_expired"
                 )
@@ -267,6 +277,9 @@ class UsageProbe:
             return empty.model_copy(
                 update={"status": "unavailable"}
             ), code if code >= 500 or code == 429 else 503
-        if provider == "codex":
-            return parse_codex_usage(payload, now=now, account_key=identity), code
-        return parse_claude_usage(payload, now=now), code
+        try:
+            if provider == "codex":
+                return parse_codex_usage(payload, now=now, account_key=identity), code
+            return parse_claude_usage(payload, now=now), code
+        except (ValueError, TypeError, ValidationError):
+            return empty.model_copy(update={"status": "unavailable"}), 503

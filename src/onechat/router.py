@@ -328,23 +328,28 @@ class Router:
     ) -> tuple[TurnResult, bool]:
         executor = self.executors[spec.id]
         req = await self._build_request(session_id, spec, need, prompt, failed)
-        result = await executor.run(req, on_event)
+        tool_seen = False
+
+        def tracked(event: Event) -> None:
+            nonlocal tool_seen
+            if event.kind == "tool":
+                tool_seen = True
+            if on_event is not None:
+                on_event(event)
+
+        started = self._clock()
+        result = await executor.run(req, tracked)
         if (
             result.error_kind == "plugin_mcp_auth"
             and not req.isolate_plugins
             and not result.text
+            and not tool_seen
             and spec.kind == "cli"
             and spec.profile == "codex"
         ):
-            self.quota.record(
-                spec,
-                result,
-                session_id,
-                run_id,
-                all_specs=[e.spec for e in self.executors.values()],
-                profiles=self.config.profiles,
-            )
-            isolated = req.model_copy(update={"isolate_plugins": True})
+            elapsed = max(0.0, self._clock() - started)
+            remaining = max(1, int(req.timeout_s - elapsed))
+            isolated = req.model_copy(update={"isolate_plugins": True, "timeout_s": remaining})
             return await executor.run(isolated, on_event), bool(req.native_session_id)
         if result.stop == Stop.ERROR and req.native_session_id and stale_session(result.error):
             self.quota.record(

@@ -1038,7 +1038,9 @@ def test_real_auth_in_stderr_not_overridden_by_stdout_tool_text() -> None:
     r1 = FakeProcessRunner(
         exit_code=1,
         stderr_tail="401 Unauthorized",
-        lines=['{"type":"item.completed","item":{"type":"mcp_tool_call","text":"mcp tools listed"}}'],
+        lines=[
+            '{"type":"item.completed","item":{"type":"mcp_tool_call","text":"mcp tools listed"}}'
+        ],
     )
     res1 = asyncio.run(executor(r1, profile=profile).run(_req()))
     assert res1.stop == Stop.AUTH
