@@ -99,12 +99,12 @@ class AsyncProcessRunner:
             stderr=asyncio.subprocess.PIPE,
             start_new_session=True,
         )
-        await self._snapshot(proc.pid)
         stdout_lines: list[str] = []
         stderr_buf = bytearray()
         stdout_budget = [MAX_STDOUT_TOTAL_BYTES]
         timed_out = False
         try:
+            await self._snapshot(proc.pid)
             await self._run_with_watchdogs(
                 proc,
                 stdin,
@@ -118,11 +118,9 @@ class AsyncProcessRunner:
         except TimeoutError:
             timed_out = True
             await self._terminate_group(proc)
-        except asyncio.CancelledError:
+        finally:
             await self._terminate_group(proc)
-            raise
-        await self._terminate_group(proc)
-        self._trees.pop(proc.pid, None)
+            self._trees.pop(proc.pid, None)
         return ProcResult(
             exit_code=proc.returncode if proc.returncode is not None else -1,
             stdout_lines=stdout_lines,
@@ -303,7 +301,22 @@ class AsyncProcessRunner:
             return {pid} if start is None and pid not in groups else set()
         return collect_signal_targets(pid, rows, known, pids, groups, root_start=start)
 
+    async def _terminate_untracked(self, proc: asyncio.subprocess.Process) -> None:
+        # Snapshot may have been cancelled before it could record the new session.
+        if proc.pid <= 1 or getattr(proc, "returncode", 0) is not None:
+            return
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            if os.getpgid(proc.pid) != proc.pid or proc.pid == os.getpgrp():
+                return
+            os.killpg(proc.pid, signal.SIGTERM)
+            await asyncio.sleep(0.2)
+            if proc.returncode is None and os.getpgid(proc.pid) == proc.pid:
+                os.killpg(proc.pid, signal.SIGKILL)
+
     async def _terminate_group(self, proc: asyncio.subprocess.Process) -> None:
+        if proc.pid not in self._trees:
+            await self._terminate_untracked(proc)
+            return
         targets = await self._targets(proc.pid)
         for group in targets:
             with contextlib.suppress(ProcessLookupError, PermissionError):
