@@ -302,9 +302,30 @@ def test_unauth_backoff_ladder_and_token_change(tmp_path) -> None:
     now[0] += 3600 - 1
     probe.codex(tmp_path, force=True)
     assert len(calls) == 2
+    now[0] += 1
+    probe.codex(tmp_path, force=True)
+    assert len(calls) == 3
+    now[0] += 7200 - 1
+    probe.codex(tmp_path, force=True)
+    assert len(calls) == 3
+    now[0] += 1
+    probe.codex(tmp_path, force=True)
+    assert len(calls) == 4
     auth.write_text(json.dumps({"tokens": {"access_token": "b"}}))
     probe.codex(tmp_path)
-    assert len(calls) == 3
+    assert len(calls) == 5
+
+
+def test_codex_fingerprint_tracks_auth_json_openai_api_key(tmp_path) -> None:
+    from onechat.usage_probe import UsageProbe
+
+    auth = tmp_path / "auth.json"
+    auth.write_text(json.dumps({"OPENAI_API_KEY": "sk-test-1"}))
+    probe = UsageProbe(fetch=lambda *_: (200, {}), clock=lambda: 1000.0)
+    fp1 = probe._fingerprint("codex", tmp_path)
+    auth.write_text(json.dumps({}))
+    fp2 = probe._fingerprint("codex", tmp_path)
+    assert fp1 != fp2
 
 
 def test_stale_unauthorized_probe_cannot_poison_cleared_cache(tmp_path) -> None:
@@ -347,7 +368,6 @@ def test_macos_keychain_nfc_default_home_and_hex_decode(tmp_path) -> None:
     import unicodedata
 
     from onechat.macos_keychain import claude_keychain_service_name, decode_mac_keychain_secret
-
     from onechat.usage_probe import UsageProbe
 
     name = str(tmp_path / "café")

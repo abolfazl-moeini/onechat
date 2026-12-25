@@ -122,8 +122,10 @@ def test_api_executor_rejects_reasoning_effort() -> None:
 
 
 def test_spend_summary_model_and_usage_cost_fields() -> None:
+    import onechat
     from onechat.contracts import SpendSummary, Usage
 
+    assert onechat.SpendSummary is SpendSummary
     s = SpendSummary()
     assert s.total_usd == 0.0 and s.unpriced_calls == 0
     u = Usage(cost_status="reported", provider_record_id="r-1")

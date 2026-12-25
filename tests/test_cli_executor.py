@@ -1140,10 +1140,32 @@ def test_stderr_quota_not_overridden_by_stdout_context_or_billing_text() -> None
 def test_child_env_inheritance_scrubs_injection_and_deduplicates_proxy(monkeypatch) -> None:
     from onechat.executors.cli import _child_env
 
-    for key in ("LD_PRELOAD", "NODE_OPTIONS", "GIT_DIR", "https_proxy"):
+    for key in (
+        "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",
+        "ONECHAT_SESSION_ID",
+        "NODE_OPTIONS",
+        "GIT_DIR",
+        "https_proxy",
+    ):
         monkeypatch.setenv(key, "inherited")
-    env = _child_env(spec(inherit_env=True, env={"HTTPS_PROXY": "configured"}))
-    assert not {"LD_PRELOAD", "NODE_OPTIONS", "GIT_DIR", "https_proxy"} & env.keys()
+    env = _child_env(
+        spec(
+            inherit_env=True,
+            env={"HTTPS_PROXY": "configured", "LD_PRELOAD": "/evil.so"},
+        )
+    )
+    assert (
+        not {
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "ONECHAT_SESSION_ID",
+            "NODE_OPTIONS",
+            "GIT_DIR",
+            "https_proxy",
+        }
+        & env.keys()
+    )
     assert env["HTTPS_PROXY"] == "configured"
     assert "127.0.0.1" in env["NO_PROXY"]
 

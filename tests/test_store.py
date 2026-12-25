@@ -387,6 +387,33 @@ def test_usage_v4_migration_and_extended_accounting(tmp_path) -> None:
     store.close()
 
 
+def test_usage_v5_direct_migration_to_v6(tmp_path) -> None:
+    path = tmp_path / "v5.db"
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE schema_versions(component TEXT PRIMARY KEY, version INTEGER)")
+    conn.execute("INSERT INTO schema_versions VALUES('router',5)")
+    conn.execute(
+        "CREATE TABLE usage(id INTEGER PRIMARY KEY, ts REAL, executor_id TEXT, "
+        "session_id TEXT, run_id TEXT, input_tokens INTEGER, output_tokens INTEGER, "
+        "cost_usd REAL, stop TEXT, cache_read_tokens INTEGER DEFAULT 0, "
+        "cache_write_tokens INTEGER DEFAULT 0, session_cost_usd REAL, native_id TEXT)"
+    )
+    conn.commit()
+    conn.close()
+    store = Store(path)
+    try:
+        cols = {row["name"] for row in store.conn.execute("PRAGMA table_info(usage)").fetchall()}
+        assert {"cost_class", "cost_status", "provider_record_id"} <= cols
+        assert (
+            store.conn.execute(
+                "SELECT version FROM schema_versions WHERE component='router'"
+            ).fetchone()[0]
+            == 6
+        )
+    finally:
+        store.close()
+
+
 def test_spend_summary_filters_by_cost_class_and_excludes_reserved(store) -> None:
     from onechat.contracts import CostClass
 

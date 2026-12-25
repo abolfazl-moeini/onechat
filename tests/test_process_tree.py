@@ -294,6 +294,40 @@ def test_signal_plan_never_signals_foreign_groups_and_rechecks_child_start(monke
         returncode = 0
 
     asyncio.run(runner._terminate_group(Proc()))  # type: ignore[arg-type]
+    assert ("group", 55555, signal.SIGTERM) in signals
     assert ("group", 55555, signal.SIGSTOP) in signals
     assert ("group", 55555, signal.SIGKILL) in signals
     assert not any(pid in (99999, 77777, 55556) for _, pid, _ in signals)
+
+
+def test_terminate_group_kills_targets_even_when_second_scan_empty(monkeypatch) -> None:
+    import signal
+
+    signals = []
+    monkeypatch.setattr("os.killpg", lambda pid, sig: signals.append((pid, sig)))
+    passes = iter([{55555}, set()])
+    runner = AsyncProcessRunner(process_table_reader=lambda: [])
+    runner._trees[55555] = ("root", {55555}, {1}, {1})
+
+    async def fake_targets(_pid: int, *, unreaped: bool = False) -> set[int]:
+        return next(passes)
+
+    runner._targets = fake_targets  # type: ignore[method-assign]
+
+    class Proc:
+        pid = 55555
+        returncode = 0
+
+    asyncio.run(runner._terminate_group(Proc()))  # type: ignore[arg-type]
+    assert (55555, signal.SIGTERM) in signals
+    assert (55555, signal.SIGSTOP) in signals
+    assert (55555, signal.SIGKILL) in signals
+
+
+def test_signal_plan_keeps_known_pgid_when_leader_exited() -> None:
+    from onechat.executors.process_tree import ProcessRow, collect_signal_plan
+
+    rows = [ProcessRow(55556, 1, 55555, "child")]
+    groups, direct = collect_signal_plan(55555, rows, {55555}, {1}, {1})
+    assert groups == {55555}
+    assert direct == {}

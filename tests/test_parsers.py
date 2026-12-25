@@ -652,3 +652,10 @@ def test_cc_parser_extracts_rejected_rate_limit_event_ignores_allowed() -> None:
 
     assert parse("claude_stream_json", [event("rejected")]).quota_reset_at == 1893456000
     assert parse("claude_stream_json", [event("allowed")]).quota_reset_at is None
+    second_missing = json.dumps(
+        {"type": "rate_limit_event", "rate_limit_info": {"status": "rejected"}}
+    )
+    assert (
+        parse("claude_stream_json", [event("rejected"), second_missing]).quota_reset_at
+        == 1893456000
+    )

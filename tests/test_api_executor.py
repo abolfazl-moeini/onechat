@@ -764,11 +764,13 @@ def test_api_executor_cached_tokens_netting_and_overflow_guard() -> None:
 
 
 def test_api_executor_content_filter_returns_error() -> None:
-    chunks = [_rich_chunk("", None, finish_reason="content_filter")]
+    chunks = [_rich_chunk("", None, model="gpt-filtered-1", finish_reason="content_filter")]
     exe = ApiExecutor(spec(), client_factory=lambda s: FakeOpenAI(chunks))
     result = asyncio.run(exe.run(req()))
     assert result.stop == Stop.ERROR
     assert "content_filter" in (result.error or "")
+    assert result.served_model == "gpt-filtered-1"
+    assert result.served_model_reason is None
 
 
 def test_api_executor_preserves_served_model_and_never_falls_back_to_requested() -> None:
