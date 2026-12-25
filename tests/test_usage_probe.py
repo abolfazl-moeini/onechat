@@ -328,6 +328,47 @@ def test_codex_fingerprint_tracks_auth_json_openai_api_key(tmp_path) -> None:
     assert fp1 != fp2
 
 
+def test_claude_keychain_reader_error_returns_unavailable(tmp_path) -> None:
+    from onechat.usage_probe import UsageProbe
+
+    def boom(_service: str) -> str | None:
+        raise OSError("keychain locked")
+
+    probe = UsageProbe(
+        fetch=lambda *_: (200, {"five_hour": {"utilization": 10}}),
+        clock=lambda: 1000.0,
+        use_keychain=True,
+        keychain_reader=boom,
+    )
+    snap = probe.claude(tmp_path)
+    assert snap.status == "unavailable"
+
+
+def test_claude_keychain_token_rotation_changes_cache_key(tmp_path) -> None:
+    from onechat.usage_probe import UsageProbe
+
+    token = ["tok-1"]
+    calls = []
+
+    def reader(_service: str) -> str:
+        return json.dumps({"claudeAiOauth": {"accessToken": token[0]}})
+
+    def fetch(*_):
+        calls.append(token[0])
+        return (401, {}) if token[0] == "tok-1" else (200, {"five_hour": {"utilization": 5}})
+
+    probe = UsageProbe(
+        fetch=fetch,
+        clock=lambda: 1000.0,
+        use_keychain=True,
+        keychain_reader=reader,
+    )
+    assert probe.claude(tmp_path).status == "token_expired"
+    token[0] = "tok-2"
+    assert probe.claude(tmp_path).status == "live"
+    assert calls == ["tok-1", "tok-2"]
+
+
 def test_stale_unauthorized_probe_cannot_poison_cleared_cache(tmp_path) -> None:
     from onechat.usage_probe import UsageProbe
 

@@ -331,3 +331,29 @@ def test_signal_plan_keeps_known_pgid_when_leader_exited() -> None:
     groups, direct = collect_signal_plan(55555, rows, {55555}, {1}, {1})
     assert groups == {55555}
     assert direct == {}
+
+
+def test_terminate_group_skips_direct_sigkill_when_second_ps_fails(monkeypatch) -> None:
+    import signal
+
+    from onechat.executors.process_tree import ProcessRow
+
+    rows = [
+        ProcessRow(55555, 1, 55555, "root"),
+        ProcessRow(55556, 55555, 99999, "child"),
+        ProcessRow(99998, 1, 99999, "protected"),
+    ]
+    scans = iter([rows, None])
+    direct_killed: list[tuple[int, int]] = []
+    monkeypatch.setattr("os.killpg", lambda pid, sig: None)
+    monkeypatch.setattr("os.kill", lambda pid, sig: direct_killed.append((pid, sig)))
+    runner = AsyncProcessRunner(process_table_reader=lambda: next(scans))
+    runner._trees[55555] = ("root", {55555}, {1, 99998}, {1, 99999})
+
+    class Proc:
+        pid = 55555
+        returncode = 0
+
+    asyncio.run(runner._terminate_group(Proc()))  # type: ignore[arg-type]
+    assert direct_killed == []
+    assert signal.SIGKILL == 9
