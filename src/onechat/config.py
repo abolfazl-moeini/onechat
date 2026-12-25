@@ -14,6 +14,7 @@ from typing import Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from yaml.constructor import ConstructorError
 
 from .contracts import Capability, CostClass, ExecutorSpec, Tier
 from .scoring import SkillRoutingConfig
@@ -204,9 +205,28 @@ class RouterConfig(BaseModel):
         return self
 
 
+class UniqueKeySafeLoader(yaml.SafeLoader):
+    def construct_mapping(self, node, deep=False):
+        seen = set()
+        for key_node, _ in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                continue
+            key = self.construct_object(key_node, deep=deep)
+            try:
+                duplicate = key in seen
+                seen.add(key)
+            except TypeError as exc:
+                raise ConstructorError(
+                    None, None, "unhashable mapping key", key_node.start_mark
+                ) from exc
+            if duplicate:
+                raise ConstructorError(None, None, f"duplicate key {key!r}", key_node.start_mark)
+        return super().construct_mapping(node, deep=deep)
+
+
 def _read_yaml(path: Path) -> dict:
     with path.open(encoding="utf-8") as fh:
-        data = yaml.safe_load(fh)
+        data = yaml.load(fh, Loader=UniqueKeySafeLoader)
     if data is None:
         return {}
     if not isinstance(data, dict):

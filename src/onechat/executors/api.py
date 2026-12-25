@@ -50,10 +50,6 @@ def _exc_had_call(exc: Exception, result: TurnResult) -> bool | None:
     return None
 
 
-def text_acc(texts: list[str]) -> str:
-    return "".join(texts)
-
-
 def _cached_tokens(usage: object) -> int:
     details = getattr(usage, "prompt_tokens_details", None)
     raw = getattr(details, "cached_tokens", 0)
@@ -296,12 +292,16 @@ class ApiExecutor:
         text = "".join(texts)
         usage_obj = self._usage(input_tokens, output_tokens, cost_usd, cache_read, record_id)
         if finish_reason == "content_filter":
-            return TurnResult(
-                stop=Stop.ERROR,
-                text=text,
-                error="provider content_filter",
-                usage=usage_obj,
-                duration_s=_elapsed(start),
+            return _stamp_served(
+                TurnResult(
+                    stop=Stop.ERROR,
+                    text=text,
+                    error="provider content_filter",
+                    usage=usage_obj,
+                    duration_s=_elapsed(start),
+                ),
+                served,
+                True,
             )
         if not text:
             return _stamp_served(

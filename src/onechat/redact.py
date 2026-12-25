@@ -4,9 +4,15 @@ with sk/ask never match; real provider prefixes, Bearer headers and URL userinfo
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from collections.abc import Callable, Iterable
+from typing import Any
+
+PEM_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]+?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+)
 
 SECRET_RE = re.compile(
     r"\b(?:"
@@ -33,7 +39,7 @@ _MIN_ENV_VALUE_LEN = 8
 
 def redact(text: str) -> str:
     """Mask secret-shaped tokens (T04: provider-prefix exact shapes, no sk/ask false hits)."""
-    out = SECRET_RE.sub(MASK, text)
+    out = SECRET_RE.sub(MASK, PEM_RE.sub(MASK, text))
     out = BEARER_RE.sub("Bearer " + MASK, out)
     return URL_USERINFO_RE.sub(MASK, out)
 
@@ -171,3 +177,19 @@ def make_diagnostic_redactor(
         return redact_diagnostic(configured(text))
 
     return clean
+
+
+def redact_tree(value: Any, redactor: Callable[[str], str] = redact) -> Any:
+    if isinstance(value, str):
+        return redactor(value)
+    if isinstance(value, dict):
+        return {key: redact_tree(item, redactor) for key, item in value.items()}
+    if isinstance(value, list):
+        return [redact_tree(item, redactor) for item in value]
+    if isinstance(value, tuple):
+        return tuple(redact_tree(item, redactor) for item in value)
+    return value
+
+
+def redact_json(value: Any, redactor: Callable[[str], str] = redact) -> str:
+    return redactor(json.dumps(redact_tree(value, redactor), ensure_ascii=False))

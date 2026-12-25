@@ -67,6 +67,46 @@ def protected_groups(rows: list[ProcessRow], pid: int) -> tuple[set[int], set[in
     return pids, groups
 
 
+def collect_signal_plan(
+    root: int,
+    rows: list[ProcessRow] | None,
+    known_pgids: set[int],
+    protected_pids: set[int],
+    protected_pgids: set[int],
+    *,
+    root_start: str | None = None,
+) -> tuple[set[int], dict[int, str]]:
+    if rows is None or root <= 1 or root in protected_pids:
+        return set(), {}
+    root_row = next((row for row in rows if row.pid == root), None)
+    if root_start and root_row and root_row.lstart != root_start:
+        return set(), {}
+    descendants = {root}
+    while True:
+        added = {row.pid for row in rows if row.ppid in descendants} - descendants
+        if not added:
+            break
+        descendants.update(added)
+    blocked = protected_pgids | {row.pgid for row in rows if row.pid in protected_pids}
+    leaders = {
+        row.pgid
+        for row in rows
+        if ((row.pid == row.pgid and row.pid in descendants) or row.pgid in known_pgids)
+        and row.pgid > 1
+        and row.pgid not in blocked
+    }
+    known_pgids.update(leaders)
+    direct = {
+        row.pid: row.lstart
+        for row in rows
+        if row.pid in descendants
+        and row.pid not in protected_pids
+        and row.pid > 1
+        and row.pgid in blocked
+    }
+    return leaders, direct
+
+
 def collect_signal_targets(
     root: int,
     rows: list[ProcessRow] | None,
@@ -76,18 +116,6 @@ def collect_signal_targets(
     *,
     root_start: str | None = None,
 ) -> set[int]:
-    if rows is None or root <= 1 or root in protected_pids:
-        return set()
-    root_row = next((row for row in rows if row.pid == root), None)
-    if root_start and root_row and root_row.lstart != root_start:
-        return set()
-    descendants = {root}
-    while True:
-        added = {row.pid for row in rows if row.ppid in descendants} - descendants
-        if not added:
-            break
-        descendants.update(added)
-    known_pgids.update(row.pgid for row in rows if row.pid in descendants)
-    active = {row.pgid for row in rows if row.pid in descendants or row.pgid in known_pgids}
-    blocked = protected_pgids | {row.pgid for row in rows if row.pid in protected_pids}
-    return {group for group in active if group > 1 and group not in blocked}
+    return collect_signal_plan(
+        root, rows, known_pgids, protected_pids, protected_pgids, root_start=root_start
+    )[0]

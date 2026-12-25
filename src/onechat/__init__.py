@@ -6,6 +6,7 @@ from .contracts import (
     Event,
     ExecutorSpec,
     Message,
+    SpendSummary,
     Stop,
     Tier,
     TurnRequest,

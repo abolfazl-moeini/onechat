@@ -18,6 +18,12 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .macos_keychain import (
+    claude_keychain_service_name,
+    decode_mac_keychain_secret,
+    read_mac_keychain,
+)
+
 CODEX_URL = "https://chatgpt.com/backend-api/wham/usage"
 CLAUDE_URL = "https://api.anthropic.com/api/oauth/usage"
 _UNAUTH_BACKOFF_S = (1800, 3600, 7200)
@@ -185,10 +191,14 @@ class UsageProbe:
         clock: Callable[[], float] = time.time,
         *,
         allow_env_token: bool = False,
+        use_keychain: bool = False,
+        keychain_reader: Callable[[str], str | None] | None = None,
     ) -> None:
         self._fetch = fetch
         self._clock = clock
         self._allow_env_token = allow_env_token
+        self._use_keychain = use_keychain
+        self._keychain_reader = keychain_reader or read_mac_keychain
         self._lock = threading.Lock()
         self._cache: dict[tuple[str, str, str], tuple[PlanQuotaSnapshot, float, float]] = {}
         self._last_good: dict[tuple[str, str, str], PlanQuotaSnapshot] = {}
@@ -216,7 +226,10 @@ class UsageProbe:
         if provider == "codex":
             data = _credentials(path / "auth.json")
             tokens = _mapping(data.get("tokens"))
-            api_mode = bool(os.environ.get("OPENAI_API_KEY"))
+            api_mode = bool(
+                os.environ.get("OPENAI_API_KEY")
+                or (data.get("OPENAI_API_KEY") and not tokens.get("access_token"))
+            )
             parts = (
                 data.get("email"),
                 tokens.get("account_id"),
@@ -282,6 +295,17 @@ class UsageProbe:
                 self._inflight.pop(key, None)
                 event.set()
 
+    def _keychain_credentials(self, path: Path) -> dict:
+        if not self._use_keychain:
+            return {}
+        raw = self._keychain_reader(claude_keychain_service_name(path))
+        try:
+            return _mapping(
+                _mapping(json.loads(decode_mac_keychain_secret(raw or ""))).get("claudeAiOauth")
+            )
+        except ValueError:
+            return {}
+
     def _probe(self, provider: str, path: Path, now: float) -> tuple[PlanQuotaSnapshot, int]:
         empty = PlanQuotaSnapshot(provider=provider, status="token_expired", checked_at=now)
         if provider == "codex":
@@ -303,6 +327,8 @@ class UsageProbe:
                 return empty.model_copy(update={"status": "unavailable"}), 204
             data = _mapping(_credentials(path / ".credentials.json").get("claudeAiOauth"))
             env_token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") if self._allow_env_token else None
+            if not env_token and not data.get("accessToken"):
+                data = self._keychain_credentials(path)
             token = env_token or data.get("accessToken")
             expires = _epoch_seconds(data.get("expiresAt"))
             refresh_expires = _epoch_seconds(data.get("refreshTokenExpiresAt"))
@@ -311,7 +337,10 @@ class UsageProbe:
                     "token_stale" if refresh_expires and refresh_expires > now else "token_expired"
                 )
                 return empty.model_copy(update={"status": status}), 401
-            identity = (None, None)
+            email = _mapping(_credentials(path / ".claude.json").get("oauthAccount")).get(
+                "emailAddress"
+            )
+            identity = (email if isinstance(email, str) else None, None)
             headers = {"Authorization": f"Bearer {token}", "anthropic-beta": "oauth-2025-04-20"}
             url = CLAUDE_URL
         if not isinstance(token, str) or not token:
@@ -336,7 +365,9 @@ class UsageProbe:
             if provider == "codex":
                 snapshot = parse_codex_usage(payload, now=now, account_key=identity)
             else:
-                snapshot = parse_claude_usage(payload, now=now)
+                snapshot = parse_claude_usage(payload, now=now).model_copy(
+                    update={"account_key": identity}
+                )
             return snapshot, 503 if snapshot.status == "unavailable" else code
         except (ValueError, TypeError):
             return empty.model_copy(update={"status": "unavailable"}), 503

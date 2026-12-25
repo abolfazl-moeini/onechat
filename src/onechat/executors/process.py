@@ -20,6 +20,7 @@ from pydantic import BaseModel
 
 from .process_stderr import StderrLines
 from .process_tree import (
+    collect_signal_plan,
     collect_signal_targets,
     protected_groups,
     read_process_table,
@@ -63,6 +64,7 @@ class AsyncProcessRunner:
     def __init__(self, process_table_reader=read_process_table) -> None:
         self._reader = process_table_reader
         self._trees: dict[int, tuple[str | None, set[int], set[int], set[int]]] = {}
+        self._direct: dict[int, dict[int, str]] = {}
 
     async def _snapshot(self, pid: int) -> None:
         rows = await asyncio.to_thread(self._reader)
@@ -120,6 +122,7 @@ class AsyncProcessRunner:
         finally:
             await self._terminate_group(proc)
             self._trees.pop(proc.pid, None)
+            self._direct.pop(proc.pid, None)
         return ProcResult(
             exit_code=proc.returncode if proc.returncode is not None else -1,
             stdout_lines=stdout_lines,
@@ -300,7 +303,9 @@ class AsyncProcessRunner:
         start, known, pids, groups = state
         if not rows:
             return {group for group in ({pid} | known) if group > 1 and group not in groups}
-        return collect_signal_targets(pid, rows, known, pids, groups, root_start=start)
+        targets, direct = collect_signal_plan(pid, rows, known, pids, groups, root_start=start)
+        self._direct[pid] = direct
+        return targets
 
     async def _terminate_untracked(self, proc: asyncio.subprocess.Process) -> None:
         # Snapshot may have been cancelled before it could record the new session.
@@ -323,16 +328,26 @@ class AsyncProcessRunner:
             return
         unreaped = getattr(proc, "returncode", None) is None
         targets = await self._targets(proc.pid, unreaped=unreaped)
+        direct = self._direct.get(proc.pid, {}).copy()
         for group in targets:
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(group, signal.SIGTERM)
-        if targets:
+        if targets or direct:
             await asyncio.sleep(0.2)
-            unreaped = getattr(proc, "returncode", None) is None
-            second = await self._targets(proc.pid, unreaped=unreaped)
+            for group in targets:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(group, signal.SIGSTOP)
+            second = await self._targets(
+                proc.pid, unreaped=getattr(proc, "returncode", None) is None
+            )
             for group in targets | second:
                 with contextlib.suppress(ProcessLookupError, PermissionError):
                     os.killpg(group, signal.SIGKILL)
+            current = self._direct.get(proc.pid, {})
+            for pid, start in direct.items():
+                if current.get(pid) == start:
+                    with contextlib.suppress(ProcessLookupError, PermissionError):
+                        os.kill(pid, signal.SIGKILL)
         if getattr(proc, "returncode", None) is None:
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(proc.wait(), timeout=1)

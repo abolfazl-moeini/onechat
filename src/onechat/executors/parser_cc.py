@@ -83,9 +83,9 @@ class CCFamily:
         elif kind == "rate_limit_event":
             info = _dict_or(data.get("rate_limit_info"))
             if str(info.get("status") or "").lower() == "rejected":
-                self.quota_reset_at = _reset_timestamp(
-                    info.get("resetsAt") or info.get("resets_at")
-                )
+                reset = _reset_timestamp(info.get("resetsAt") or info.get("resets_at"))
+                if reset is not None:
+                    self.quota_reset_at = reset
         elif kind == "result":
             self._result(data)
         elif kind == "message":  # gemini-native stream shape
