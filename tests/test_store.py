@@ -508,3 +508,10 @@ def test_usage_dedup_by_provider_record_id(store) -> None:
     assert abs(summary.total_usd - 0.25) < 1e-9
     row = store.conn.execute("SELECT SUM(input_tokens) AS s FROM usage").fetchone()
     assert row["s"] == 100
+
+
+def test_spend_and_spend_summary_redact_run_id_filter(store) -> None:
+    raw_run = "run-sk-ant-api03-1234567890abcdef123456"
+    store.record_usage(100.0, "e", "s", raw_run, 10, 5, 0.5, "done", cost_status="reported")
+    assert abs(store.spend(0.0, run_id=raw_run) - 0.5) < 1e-9
+    assert abs(store.spend_summary(0.0, run_id=raw_run).total_usd - 0.5) < 1e-9

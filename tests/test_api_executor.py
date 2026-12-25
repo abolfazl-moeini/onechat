@@ -796,3 +796,19 @@ def test_api_executor_preserves_served_model_and_never_falls_back_to_requested()
         ApiExecutor(spec(model="A"), client_factory=lambda s: FakeOpenAI([], exc=exc)).run(req())
     )
     assert r3.served_model is None and r3.served_model_reason == "no_model_call"
+
+
+def test_api_executor_invalid_provider_cost_preserves_text_and_served_model() -> None:
+    for bad_cost in (-0.01, "oops", float("nan"), float("inf"), True):
+        usage = SimpleNamespace(prompt_tokens=10, completion_tokens=5, cost=bad_cost)
+        chunks = [_rich_chunk("hello", usage, model="served-B")]
+        res = asyncio.run(
+            ApiExecutor(spec(model="A"), client_factory=lambda s, c=chunks: FakeOpenAI(c)).run(
+                req()
+            )
+        )
+        assert res.stop == Stop.DONE, bad_cost
+        assert res.text == "hello"
+        assert res.served_model == "served-B"
+        assert res.usage.cost_usd is None
+        assert res.usage.cost_status == "unknown"

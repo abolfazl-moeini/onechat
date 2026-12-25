@@ -1180,6 +1180,17 @@ def test_agy_resource_exhausted_is_quota() -> None:
     assert result.stop == Stop.QUOTA
 
 
+def test_cli_executor_unexpected_exception_sets_unconfirmed_served_reason() -> None:
+    class BoomRunner(FakeProcessRunner):
+        async def run(self, *args, **kwargs):
+            raise RuntimeError("boom")
+
+    res = asyncio.run(executor(BoomRunner()).run(_req()))
+    assert res.stop == Stop.ERROR
+    assert res.served_model is None
+    assert res.served_model_reason == "unconfirmed"
+
+
 def test_claude_event_reset_takes_precedence(monkeypatch) -> None:
     from datetime import UTC, datetime
 

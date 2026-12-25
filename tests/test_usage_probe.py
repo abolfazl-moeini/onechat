@@ -446,3 +446,31 @@ def test_keychain_is_opt_in_and_uses_profile_account_email(tmp_path) -> None:
     snap = probe.claude(tmp_path)
     assert snap.status == "live" and snap.account_key == ("a@b.test", None)
     assert len(calls) == 1
+    # Repeated calls inside the 90s fresh window must not re-invoke security.
+    assert probe.claude(tmp_path).status == "live"
+    assert probe.claude(tmp_path).status == "live"
+    assert len(calls) == 1
+
+
+def test_keychain_missing_or_denied_returns_unavailable_without_lockout(tmp_path) -> None:
+    from onechat.usage_probe import UsageProbe
+
+    raw: list[str | None] = [None]
+    fetches = []
+
+    def fetch(*_):
+        fetches.append(1)
+        return 200, {"five_hour": {"utilization": 10}}
+
+    probe = UsageProbe(
+        fetch=fetch,
+        clock=lambda: 1000.0,
+        use_keychain=True,
+        keychain_reader=lambda _s: raw[0],
+    )
+    assert probe.claude(tmp_path).status == "unavailable"
+    assert fetches == []
+    # Once Keychain unlocks immediately, a probe must not be blocked by a 401 lockout.
+    raw[0] = json.dumps({"claudeAiOauth": {"accessToken": "unlocked"}})
+    assert probe.claude(tmp_path, force=True).status == "live"
+    assert len(fetches) == 1
