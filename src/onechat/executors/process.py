@@ -302,6 +302,7 @@ class AsyncProcessRunner:
             return set()
         start, known, pids, groups = state
         if not rows:
+            self._direct[pid] = {}
             return {group for group in ({pid} | known) if group > 1 and group not in groups}
         targets, direct = collect_signal_plan(pid, rows, known, pids, groups, root_start=start)
         self._direct[pid] = direct
@@ -337,6 +338,7 @@ class AsyncProcessRunner:
             for group in targets:
                 with contextlib.suppress(ProcessLookupError, PermissionError):
                     os.killpg(group, signal.SIGSTOP)
+            self._direct.pop(proc.pid, None)
             second = await self._targets(
                 proc.pid, unreaped=getattr(proc, "returncode", None) is None
             )

@@ -7,6 +7,7 @@ import http.client
 import json
 import math
 import os
+import subprocess
 import threading
 import time
 import urllib.error
@@ -222,7 +223,16 @@ class UsageProbe:
                 if snapshot.status in ("token_expired", "token_stale"):
                     del self._cache[key]
 
-    def _fingerprint(self, provider: str, path: Path) -> str:
+    def _maybe_keychain(self, provider: str, path: Path) -> dict | None:
+        if provider != "claude" or not self._use_keychain:
+            return {}
+        data = _mapping(_credentials(path / ".credentials.json").get("claudeAiOauth"))
+        env_token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") if self._allow_env_token else None
+        if env_token or data.get("accessToken"):
+            return {}
+        return self._keychain_credentials(path)
+
+    def _fingerprint(self, provider: str, path: Path, kc_creds: dict | None = None) -> str:
         if provider == "codex":
             data = _credentials(path / "auth.json")
             tokens = _mapping(data.get("tokens"))
@@ -243,12 +253,14 @@ class UsageProbe:
             api_mode = bool(
                 os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_BASE_URL")
             )
-            raw = f"{env_token}|{data.get('accessToken')}|{api_mode}"
+            kc_token = "unavailable" if kc_creds is None else kc_creds.get("accessToken")
+            raw = f"{env_token}|{data.get('accessToken') or kc_token}|{api_mode}"
         return hashlib.sha256(raw.encode("utf-8", "ignore")).hexdigest()[:16]
 
     def _cached(self, provider: str, path: Path, force: bool) -> PlanQuotaSnapshot:
         resolved = str(path.expanduser().resolve())
-        key = (provider, resolved, self._fingerprint(provider, Path(resolved)))
+        kc_creds = self._maybe_keychain(provider, Path(resolved))
+        key = (provider, resolved, self._fingerprint(provider, Path(resolved), kc_creds))
         while True:
             with self._lock:
                 now = self._clock()
@@ -268,7 +280,7 @@ class UsageProbe:
                 )
             force = False
         try:
-            snapshot, code = self._probe(provider, Path(resolved), now)
+            snapshot, code = self._probe(provider, Path(resolved), now, kc_creds=kc_creds)
             transient = code == 429 or code >= 500
             backoff = now + 300 if transient else now
             with self._lock:
@@ -295,10 +307,13 @@ class UsageProbe:
                 self._inflight.pop(key, None)
                 event.set()
 
-    def _keychain_credentials(self, path: Path) -> dict:
+    def _keychain_credentials(self, path: Path) -> dict | None:
         if not self._use_keychain:
             return {}
-        raw = self._keychain_reader(claude_keychain_service_name(path))
+        try:
+            raw = self._keychain_reader(claude_keychain_service_name(path))
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return None
         try:
             return _mapping(
                 _mapping(json.loads(decode_mac_keychain_secret(raw or ""))).get("claudeAiOauth")
@@ -306,7 +321,9 @@ class UsageProbe:
         except ValueError:
             return {}
 
-    def _probe(self, provider: str, path: Path, now: float) -> tuple[PlanQuotaSnapshot, int]:
+    def _probe(
+        self, provider: str, path: Path, now: float, *, kc_creds: dict | None
+    ) -> tuple[PlanQuotaSnapshot, int]:
         empty = PlanQuotaSnapshot(provider=provider, status="token_expired", checked_at=now)
         if provider == "codex":
             data = _credentials(path / "auth.json")
@@ -328,7 +345,9 @@ class UsageProbe:
             data = _mapping(_credentials(path / ".credentials.json").get("claudeAiOauth"))
             env_token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") if self._allow_env_token else None
             if not env_token and not data.get("accessToken"):
-                data = self._keychain_credentials(path)
+                if kc_creds is None:
+                    return empty.model_copy(update={"status": "unavailable"}), 503
+                data = kc_creds
             token = env_token or data.get("accessToken")
             expires = _epoch_seconds(data.get("expiresAt"))
             refresh_expires = _epoch_seconds(data.get("refreshTokenExpiresAt"))
