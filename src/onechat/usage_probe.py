@@ -205,6 +205,7 @@ class UsageProbe:
         self._last_good: dict[tuple[str, str, str], PlanQuotaSnapshot] = {}
         self._inflight: dict[tuple[str, str, str], threading.Event] = {}
         self._unauth_counts: dict[tuple[str, str, str], int] = {}
+        self._live_keys: dict[tuple[str, str], tuple[str, str, str]] = {}
         self._auth_gen = 0
 
     def codex(self, config_dir: Path, *, force: bool = False) -> PlanQuotaSnapshot:
@@ -219,6 +220,7 @@ class UsageProbe:
         with self._lock:
             self._auth_gen += 1
             self._unauth_counts.clear()
+            self._live_keys.clear()
             for key, (snapshot, _, _) in list(self._cache.items()):
                 if snapshot.status in ("token_expired", "token_stale"):
                     del self._cache[key]
@@ -259,6 +261,22 @@ class UsageProbe:
 
     def _cached(self, provider: str, path: Path, force: bool) -> PlanQuotaSnapshot:
         resolved = str(path.expanduser().resolve())
+        if provider == "claude" and self._use_keychain and not force:
+            data = _mapping(_credentials(Path(resolved) / ".credentials.json").get("claudeAiOauth"))
+            env_token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") if self._allow_env_token else None
+            api_mode = bool(
+                os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_BASE_URL")
+            )
+            if not env_token and not api_mode and not data.get("accessToken"):
+                with self._lock:
+                    live_key = self._live_keys.get((provider, resolved))
+                    live_entry = self._cache.get(live_key) if live_key else None
+                    if (
+                        live_entry
+                        and live_entry[0].status == "live"
+                        and self._clock() < live_entry[1]
+                    ):
+                        return live_entry[0]
         kc_creds = self._maybe_keychain(provider, Path(resolved))
         key = (provider, resolved, self._fingerprint(provider, Path(resolved), kc_creds))
         while True:
@@ -293,9 +311,12 @@ class UsageProbe:
                     backoff = now + _UNAUTH_BACKOFF_S[min(count - 1, len(_UNAUTH_BACKOFF_S) - 1)]
                     fresh = max(fresh, backoff)
                     self._last_good.pop(key, None)
+                    self._live_keys.pop((provider, resolved), None)
                 elif code == 200:
                     self._unauth_counts.pop(key, None)
                     self._last_good[key] = snapshot
+                    if snapshot.status == "live":
+                        self._live_keys[(provider, resolved)] = key
                 elif transient:
                     good = self._last_good.get(key)
                     if good and (code == 429 or now - good.checked_at <= 1800):
@@ -314,12 +335,15 @@ class UsageProbe:
             raw = self._keychain_reader(claude_keychain_service_name(path))
         except (OSError, subprocess.SubprocessError, ValueError):
             return None
+        if raw is None or not raw.strip():
+            return None
         try:
-            return _mapping(
-                _mapping(json.loads(decode_mac_keychain_secret(raw or ""))).get("claudeAiOauth")
+            decoded = _mapping(
+                _mapping(json.loads(decode_mac_keychain_secret(raw))).get("claudeAiOauth")
             )
         except ValueError:
-            return {}
+            return None
+        return decoded or None
 
     def _probe(
         self, provider: str, path: Path, now: float, *, kc_creds: dict | None

@@ -284,6 +284,7 @@ class CliExecutor:
                 stop=stop,
                 error=self._diagnostic(f"{type(exc).__name__}: {exc}"),
                 duration_s=_elapsed(start),
+                served_model_reason="unconfirmed",
             )
 
     @staticmethod

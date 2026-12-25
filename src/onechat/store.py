@@ -500,7 +500,7 @@ class Store:
         params: list[Any] = [since_ts]
         if run_id is not None:
             where.append("run_id = ?")
-            params.append(run_id)
+            params.append(self._redact(run_id))
         if cost_classes is not None:
             vals = [c.value if isinstance(c, CostClass) else str(c) for c in cost_classes]
             if not vals:
@@ -541,9 +541,10 @@ class Store:
 
     def spend(self, since_ts: float, run_id: str | None = None) -> float:
         sql = "SELECT COALESCE(SUM(cost_usd),0) FROM usage WHERE ts>=?"
-        params: list[Any] = [since_ts] if run_id is None else [since_ts, run_id]
+        params: list[Any] = [since_ts]
         if run_id is not None:
             sql += " AND run_id=?"
+            params.append(self._redact(run_id))
         with self._lock:
             row = self._conn.execute(sql, params).fetchone()
         return float(row[0])

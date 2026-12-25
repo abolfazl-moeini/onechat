@@ -50,6 +50,13 @@ def _exc_had_call(exc: Exception, result: TurnResult) -> bool | None:
     return None
 
 
+def _valid_cost(raw: object) -> float | None:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    val = float(raw)
+    return val if math.isfinite(val) and val >= 0 else None
+
+
 def _cached_tokens(usage: object) -> int:
     details = getattr(usage, "prompt_tokens_details", None)
     raw = getattr(details, "cached_tokens", 0)
@@ -275,7 +282,7 @@ class ApiExecutor:
                 if usage is not None:
                     input_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
                     output_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
-                    cost_usd = getattr(usage, "cost", None)
+                    cost_usd = _valid_cost(getattr(usage, "cost", None))
                     cache_read = _cached_tokens(usage)
                     rid = getattr(chunk, "id", None)
                     if rid:
@@ -328,6 +335,7 @@ class ApiExecutor:
         cache_read_tokens: int = 0,
         provider_record_id: str | None = None,
     ) -> Usage:
+        cost_usd = _valid_cost(cost_usd)
         if cost_usd is not None:
             cost_status = "reported"
         elif self.spec.input_cost_per_m is not None or self.spec.output_cost_per_m is not None:
