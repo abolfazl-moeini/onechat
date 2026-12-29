@@ -221,3 +221,24 @@ reply2 = session.ask_sync(
 )
 print(f"[{reply2.executor_id}] {reply2.text}")
 ```
+
+---
+
+## Local MCP Server (`Gemini.app` / stdio)
+
+Expose `onechat` as a local `stdio` MCP server (no Docker, tunnel, or OAuth required) with 5 tools: `onechat_ask`, `onechat_sessions_list`, `onechat_session_show`, `onechat_executors_list`, and `onechat_explain`.
+
+```json
+{
+  "mcpServers": {
+    "onechat": {
+      "command": "onechat",
+      "args": ["mcp", "--allow-root", "/Users/you/Dev"]
+    }
+  }
+}
+```
+
+Import this JSON in `Gemini.app` via **Settings → Connected Apps → Custom Apps → Add custom app → Local MCP → Import JSON Config**.
+
+> Note: Packaged CLI profiles are approval-required by default. For unattended file edits via `onechat_ask` with `capability="code"`, set `ONECHAT_ALLOW_UNSAFE=1` explicitly in the MCP server `env`.

@@ -788,3 +788,49 @@ def test_parse_retry_after_new_formats(text: str, expected: int | None) -> None:
     if "Los_Angeles" in text:
         now = datetime(2026, 10, 9, 8, 0, tzinfo=UTC)
     assert parse_retry_after(text, now) == expected
+
+
+def test_model_unavailable_cools_only_target_executor_and_spares_sole_usable(tmp_path) -> None:
+    from onechat.config import CliProfile
+    from onechat.contracts import TurnResult
+
+    store, book, clock = _book(tmp_path)
+    s1 = spec(id="oc-broken", kind="cli", profile="opencode", capabilities=frozenset({"code"}))
+    s2 = spec(id="oc-healthy", kind="cli", profile="opencode", capabilities=frozenset({"code"}))
+    profile = CliProfile(
+        name="opencode",
+        binary="opencode",
+        new=["{prompt}"],
+        resume=["{prompt}"],
+        parser="opencode_json",
+        share_cooldown=True,
+    )
+    res = TurnResult(
+        stop=Stop.ERROR,
+        error_kind="model_unavailable",
+        error="Model unavailable: provider.no-route",
+        usage=Usage(),
+    )
+
+    # Sole usable must be spared
+    book.record(
+        s1, res, "sess", None, sole_usable=True, all_specs=[s1], profiles={"opencode": profile}
+    )
+    assert store.get_cooldown(s1.id) is None
+
+    # With another executor available, cools ONLY s1 (never sibling s2 on same profile)
+    book.record(
+        s1,
+        res,
+        "sess",
+        None,
+        sole_usable=False,
+        all_specs=[s1, s2],
+        profiles={"opencode": profile},
+    )
+    cd1 = store.get_cooldown(s1.id)
+    assert cd1 is not None
+    assert cd1["reason"] == "model_unavailable"
+    assert cd1["until_ts"] == pytest.approx(clock[0] + 14400, abs=1.0)
+    assert store.get_cooldown(s2.id) is None
+    store.close()

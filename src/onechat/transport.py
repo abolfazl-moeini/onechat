@@ -21,8 +21,19 @@ ErrorKind = Literal[
     "context_overflow",
     "plugin_mcp_auth",
     "runner_local",
+    "model_unavailable",
     "other",
 ]
+
+_MODEL_UNAVAILABLE_RE = re.compile(
+    r"\bprovider\.no-route\b"
+    r"|\bmodel\s+unavailable\b"
+    r"|\bno\s+endpoints\s+found\b"
+    r"|\b(?:unknown|unsupported|invalid)\s+model\b"
+    r"|\bmodel\b[^\n]{0,80}\b"
+    r"(?:not\s+found|does\s+not\s+exist|no\s+longer\s+available|deprecated|unavailable)\b",
+    re.I,
+)
 
 _STATUS = re.compile(
     r"(?:\bHTTP(?:/\d(?:\.\d)?)?\s+|\bstatus(?:[_\s-]*code)?[_:\s]*|"
@@ -92,6 +103,8 @@ def classify_transport_error(
     transport = _connection_hint(exc, lowered)
     if transport and not text and output_tokens == 0:
         return "pre_send_transient", transport
+    if status_code == 404 and _MODEL_UNAVAILABLE_RE.search(body or chain):
+        return "model_unavailable", "model_unavailable"
     if observed in (502, 503, 504) or "unexpected eof" in lowered:
         return "retryable_transport", "upstream_transport"
     return "other", None
@@ -149,4 +162,6 @@ def classify_cli_failure_text(text: str) -> ErrorKind | None:
         return "session_quota"
     if re.search(r"runner local|executable not found|spawn .*enoent", s):
         return "runner_local"
+    if _MODEL_UNAVAILABLE_RE.search(s):
+        return "model_unavailable"
     return None

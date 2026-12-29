@@ -37,8 +37,11 @@ flags were read from the local `--help` output but no live end-to-end capture ex
   API clients after pre-send connection errors are closed promptly; provider timeouts keep
   the active client. Loopback addresses alone do not mark a proxy failure as CDP-structural.
 - CLI classification checks parsed errors and stderr for WAF responses, proxy 407 auth
-  failures (using the proxy cooldown rather than 24h account auth), and local desktop
-  failures before matching authentication or quota patterns. Inactivity timeouts retain
+  failures (using the proxy cooldown rather than 24h account auth), local desktop
+  failures, and provider-level `model_unavailable` / `provider.no-route` errors (cooling
+  only the affected executor for `error_cooldown_s` without propagating to sibling
+  executors, while sparing a sole usable executor) before matching authentication or
+  quota patterns. Inactivity timeouts retain
   the timeout policy. `CliExecutor` itself does not retry automatically; `Router` retries a
   failed native session once on `stale_session` and retries Codex `plugin_mcp_auth` once
   with isolated apps/plugins when no assistant text or tool event was produced.

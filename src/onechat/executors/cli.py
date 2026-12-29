@@ -295,7 +295,7 @@ class CliExecutor:
             or any(e.kind == "tool" for e in parsed.events)
         ):
             return True
-        if result.error_kind in ("pre_send_transient", "structural_local"):
+        if result.error_kind in ("pre_send_transient", "structural_local", "model_unavailable"):
             return False
         return None
 
@@ -416,7 +416,13 @@ class CliExecutor:
             )
         diag_sources = [part for part in (parsed.error, diagnostic) if part and part.strip()]
         diag_kind = self._classify_cli_kind(diag_sources)
-        if diag_kind in ("context_overflow", "billing_credits", "plugin_mcp_auth", "runner_local"):
+        if diag_kind in (
+            "context_overflow",
+            "billing_credits",
+            "plugin_mcp_auth",
+            "runner_local",
+            "model_unavailable",
+        ):
             return TurnResult(
                 stop=Stop.ERROR, error_kind=diag_kind, error=self._diagnostic(error_text), **base
             )
@@ -451,7 +457,13 @@ class CliExecutor:
         if decided is not None:
             return decided
         kind = self._classify_cli_kind(self._stdout_failure_sources(proc))
-        if kind in ("context_overflow", "billing_credits", "plugin_mcp_auth", "runner_local"):
+        if kind in (
+            "context_overflow",
+            "billing_credits",
+            "plugin_mcp_auth",
+            "runner_local",
+            "model_unavailable",
+        ):
             return TurnResult(
                 stop=Stop.ERROR, error_kind=kind, error=self._diagnostic(error_text), **base
             )

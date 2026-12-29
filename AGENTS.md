@@ -40,6 +40,7 @@ suite. Never make the default suite depend on a developer's real `~/.onechat` st
 | `executors/` | `process.py` subprocess lifecycle; `cli.py` profile argv; `api.py` OpenAI streams; parsers |
 | `sdk.py` | `OneChatClient` / `Session` public API |
 | `cli.py`, `cli_repl.py`, `cli_doctor.py` | Typer entry points, REPL, diagnostics |
+| `mcp_server.py` | Zero-dep stdio MCP server (`initialize`/`tools/list`/`tools/call`) for `Gemini.app` and local MCP clients |
 | `benchmark.py` | Proxy health probes and circuit overrides |
 | `gitstate.py` | Sandboxed `git status`/diff-stat capture |
 | `redact.py` | Provider-token and configured-value redaction |

@@ -102,9 +102,33 @@ def test_local_proxy_refusal_is_pre_send_transient_not_cdp_structural() -> None:
         ("billing_error: your account is inactive", "billing_credits"),
         ("WordPress plugin build failed after error: " + "x" * 200 + " 401 unauthorized", None),
         ("MCP server linear returned 401 unauthorized", "plugin_mcp_auth"),
+        (
+            'Model unavailable: foo/bar {"error":{"type":"provider.no-route",'
+            '"message":"Model unavailable"}}',
+            "model_unavailable",
+        ),
+        ("No endpoints found for vendor/model-x", "model_unavailable"),
+        ("This model models/old-model is no longer available to new users", "model_unavailable"),
+        ("invalid prompt syntax: unexpected token", None),
+        ("unit test failed for user model serializer", None),
     ],
 )
 def test_cli_failure_text_categories(text, kind) -> None:
     from onechat.transport import classify_cli_failure_text
 
     assert classify_cli_failure_text(text) == kind
+
+
+def test_http_404_model_unavailable_classification() -> None:
+    from onechat.transport import classify_transport_error
+
+    assert classify_transport_error(
+        RuntimeError("NotFound"),
+        status_code=404,
+        body='{"error":{"code":404,"message":"This model models/x is no longer available"}}',
+    ) == ("model_unavailable", "model_unavailable")
+    assert classify_transport_error(
+        RuntimeError("NotFound"),
+        status_code=404,
+        body='{"error":{"code":404,"message":"Route /v1/unknown not found"}}',
+    ) == ("other", None)

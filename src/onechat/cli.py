@@ -30,6 +30,12 @@ _RUN_WORKDIR_OPT = typer.Option(None, "--workdir", help="working directory")
 _CHAT_WORKDIR_OPT = typer.Option(Path("."), "--workdir")
 _CONFIG_OPT = typer.Option(None, "--config")
 _SKILL_OPT = typer.Option(None, "--skill", help="required skill(s)")
+_ALLOW_ROOT_OPT = typer.Option(
+    None, "--allow-root", help="restrict workdir to these root(s) (repeatable)"
+)
+_DEFAULT_WORKDIR_OPT = typer.Option(
+    None, "--default-workdir", help="fallback workdir when tool calls omit it"
+)
 
 
 def _client(config_path: Path | None = None) -> AsfClient:
@@ -303,6 +309,39 @@ def chat(
         last_executor = run_chat_turn(
             sess, prompt, current_tier, current_executor, capability, last_executor
         )
+
+
+@app.command()
+def mcp(
+    config_path: Path | None = _CONFIG_OPT,
+    allow_root: list[Path] | None = _ALLOW_ROOT_OPT,
+    default_workdir: Path | None = _DEFAULT_WORKDIR_OPT,
+    timeout: int = typer.Option(300, "--timeout", min=1, max=1800, help="default ask timeout (s)"),
+) -> None:
+    """Run a local stdio MCP server for Gemini.app and other MCP clients."""
+    from .mcp_server import McpServerConfig, serve_stdio
+
+    resolved_roots: list[Path] = []
+    for raw_root in allow_root or ():
+        root = raw_root.expanduser().resolve()
+        if not root.exists() or not root.is_dir():
+            raise typer.BadParameter(f"allow-root does not exist or is not a directory: {raw_root}")
+        resolved_roots.append(root)
+    resolved_default: Path | None = None
+    if default_workdir is not None:
+        resolved_default = default_workdir.expanduser().resolve()
+        if not resolved_default.exists() or not resolved_default.is_dir():
+            raise typer.BadParameter(
+                f"default-workdir does not exist or is not a directory: {default_workdir}"
+            )
+
+    cfg = McpServerConfig(
+        config_path=config_path,
+        allowed_roots=tuple(resolved_roots),
+        default_workdir=resolved_default,
+        default_timeout_s=timeout,
+    )
+    serve_stdio(cfg)
 
 
 if __name__ == "__main__":

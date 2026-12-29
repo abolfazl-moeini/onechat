@@ -408,6 +408,7 @@ class QuotaBook:
         spec: ExecutorSpec,
         result: TurnResult,
         now: float,
+        sole_usable: bool,
         all_specs: list[ExecutorSpec] | None,
         profiles: dict[str, CliProfile] | None,
     ) -> bool:
@@ -439,6 +440,12 @@ class QuotaBook:
                 spec.id, now, self._policy.proxy_auth_cooldown_s, "proxy_auth"
             )
             return True
+        if result.error_kind == "model_unavailable":
+            if not sole_usable and self._policy.error_cooldown_s > 0:
+                self._store.set_cooldown_at_least(
+                    spec.id, now, self._policy.error_cooldown_s, "model_unavailable"
+                )
+            return True
         return False
 
     def _backend_failure(
@@ -450,7 +457,7 @@ class QuotaBook:
         all_specs: list[ExecutorSpec] | None = None,
         profiles: dict[str, CliProfile] | None = None,
     ) -> None:
-        if self._record_immediate_failure(spec, result, now, all_specs, profiles):
+        if self._record_immediate_failure(spec, result, now, sole_usable, all_specs, profiles):
             return
         existing = self._store.get_cooldown(spec.id) or {}
         is_structural = (result.error_kind == "structural_local" and spec.kind == "cli") or (
