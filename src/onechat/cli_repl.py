@@ -26,6 +26,7 @@ def slash_command(
 ) -> tuple[str, str | Tier, str | None, Any, str | None, bool]:
     """Handle one REPL slash command. Returns (command, tier, executor, session, last, done)."""
     command, _, argument = prompt.partition(" ")
+    argument = argument.strip()
     if command == "/exit":
         return command, current_tier, current_executor, sess, last_executor, True
     if command == "/tier":

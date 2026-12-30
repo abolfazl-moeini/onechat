@@ -659,3 +659,23 @@ def test_cc_parser_extracts_rejected_rate_limit_event_ignores_allowed() -> None:
         parse("claude_stream_json", [event("rejected"), second_missing]).quota_reset_at
         == 1893456000
     )
+
+
+def test_cc_family_result_status_error_and_preserves_prior_stats() -> None:
+    err_lines = [
+        json.dumps({"type": "message", "role": "assistant", "content": "partial"}),
+        json.dumps(
+            {"type": "result", "status": "error", "error": {"message": "429 RESOURCE_EXHAUSTED"}}
+        ),
+    ]
+    parsed_err = parse("gemini_stream_json", err_lines)
+    assert parsed_err.error is not None
+    assert "429" in parsed_err.error
+
+    ok_lines = [
+        json.dumps({"type": "stats", "input_tokens": 120, "output_tokens": 30}),
+        json.dumps({"type": "result", "status": "success"}),
+    ]
+    parsed_ok = parse("gemini_stream_json", ok_lines)
+    assert parsed_ok.usage.input_tokens == 120
+    assert parsed_ok.usage.output_tokens == 30

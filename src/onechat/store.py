@@ -201,12 +201,15 @@ class Store:
             )
             return c.rowcount == 1
 
-    def renew_lease(self, sid: str, owner: str, until_ts: float) -> bool:
-        """Renew only an unbroken lease: never re-claim a free/expired/foreign lease."""
+    def renew_lease(
+        self, sid: str, owner: str, until_ts: float, now_ts: float | None = None
+    ) -> bool:
+        """Renew only an unbroken, unexpired lease: never re-claim a free/expired/foreign lease."""
+        now = time.time() if now_ts is None else now_ts
         with self._lock, self._conn:
             c = self._conn.execute(
-                "UPDATE sessions SET lock_until=? WHERE id=? AND lock_owner=?",
-                (until_ts, sid, owner),
+                "UPDATE sessions SET lock_until=? WHERE id=? AND lock_owner=? AND lock_until > ?",
+                (until_ts, sid, owner, now),
             )
             return c.rowcount == 1
 
@@ -564,40 +567,52 @@ class Store:
         return float(row[0]) if row and row[0] is not None else None
 
     def delete_session(self, sid: str, *, force: bool = False, delete_usage: bool = False) -> None:
-        with self._lock, self._conn:
-            row = self._conn.execute(
-                "SELECT lock_owner, lock_until FROM sessions WHERE id=?", (sid,)
-            ).fetchone()
-            if (
-                row is not None
-                and row["lock_owner"]
-                and float(row["lock_until"] or 0) > time.time()
-                and not force
-            ):
-                raise LeaseLost(f"session {sid} has an active lease")
-            self._conn.execute("DELETE FROM turns WHERE session_id=?", (sid,))
-            self._conn.execute("DELETE FROM native_sessions WHERE session_id=?", (sid,))
-            if delete_usage:
-                self._conn.execute("DELETE FROM usage WHERE session_id=?", (sid,))
-            self._conn.execute("DELETE FROM sessions WHERE id=?", (sid,))
-
-    def prune_sessions(self, before_ts: float, *, delete_usage: bool = True) -> int:
-        """Delete idle sessions older than a cutoff; never removes an active lease."""
-        now = time.time()
-        with self._lock, self._conn:
-            rows = self._conn.execute(
-                "SELECT id FROM sessions WHERE created_at < ? "
-                "AND (lock_owner IS NULL OR lock_until IS NULL OR lock_until <= ?)",
-                (before_ts, now),
-            ).fetchall()
-            ids = [str(r["id"]) for r in rows]
-            for sid in ids:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute(
+                    "SELECT lock_owner, lock_until FROM sessions WHERE id=?", (sid,)
+                ).fetchone()
+                if (
+                    row is not None
+                    and row["lock_owner"]
+                    and float(row["lock_until"] or 0) > time.time()
+                    and not force
+                ):
+                    raise LeaseLost(f"session {sid} has an active lease")
                 self._conn.execute("DELETE FROM turns WHERE session_id=?", (sid,))
                 self._conn.execute("DELETE FROM native_sessions WHERE session_id=?", (sid,))
                 if delete_usage:
                     self._conn.execute("DELETE FROM usage WHERE session_id=?", (sid,))
                 self._conn.execute("DELETE FROM sessions WHERE id=?", (sid,))
-            return len(ids)
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+
+    def prune_sessions(self, before_ts: float, *, delete_usage: bool = True) -> int:
+        """Delete idle sessions older than a cutoff; never removes an active lease."""
+        now = time.time()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                rows = self._conn.execute(
+                    "SELECT id FROM sessions WHERE created_at < ? "
+                    "AND (lock_owner IS NULL OR lock_until IS NULL OR lock_until <= ?)",
+                    (before_ts, now),
+                ).fetchall()
+                ids = [str(r["id"]) for r in rows]
+                for sid in ids:
+                    self._conn.execute("DELETE FROM turns WHERE session_id=?", (sid,))
+                    self._conn.execute("DELETE FROM native_sessions WHERE session_id=?", (sid,))
+                    if delete_usage:
+                        self._conn.execute("DELETE FROM usage WHERE session_id=?", (sid,))
+                    self._conn.execute("DELETE FROM sessions WHERE id=?", (sid,))
+                self._conn.commit()
+                return len(ids)
+            except Exception:
+                self._conn.rollback()
+                raise
 
     def prune_usage(self, before_ts: float) -> int:
         with self._lock, self._conn:
@@ -714,7 +729,8 @@ class Store:
         return [
             str(r["stop"] or "")
             for r in self._query(
-                "SELECT stop FROM usage WHERE executor_id=? AND ts>=? ORDER BY ts",
+                "SELECT stop FROM usage WHERE executor_id=? AND ts>=? AND stop!='reserved' "
+                "ORDER BY ts",
                 (executor_id, since_ts),
             )
         ]

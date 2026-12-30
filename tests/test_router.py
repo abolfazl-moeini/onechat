@@ -316,9 +316,9 @@ def test_lease_renewed_during_turn() -> None:
         owners.append(owner)
         return original_acquire(sid, owner, until_ts, now_ts)
 
-    def spy_renew(sid, owner, until_ts):
+    def spy_renew(sid, owner, until_ts, now_ts=None):
         renewals.append(owner)
-        return original_renew(sid, owner, until_ts)
+        return original_renew(sid, owner, until_ts, now_ts=now_ts)
 
     def spy_release(sid, owner):
         released.append(owner)

@@ -143,12 +143,16 @@ class CCFamily:
         stats = data.get("stats")
         if isinstance(stats, dict):
             self._stats(stats)
-        else:
+        elif any(
+            k in data for k in ("usage", "modelUsage", "model_usage", "cost_usd", "total_cost_usd")
+        ):
             self.usage = _cc_usage(data)
         result_text = str(data.get("result") or "")
         if (
             data.get("is_error")
             or str(data.get("subtype") or "").lower().startswith("error")
+            or str(data.get("status") or "").lower() in ("error", "failed")
+            or bool(data.get("error"))
             or _short_failure(result_text)
         ):
             self._result_error(data)

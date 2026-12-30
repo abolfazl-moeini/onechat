@@ -145,7 +145,7 @@ def _invalid_target(target: BenchmarkTarget, detail: str) -> BenchmarkResult:
         model=target.model,
         status="error",
         latency_s=None,
-        enabled_override=0,
+        enabled_override=None,
         priority_override=None,
         detail=detail,
     )
@@ -258,6 +258,7 @@ def run_benchmark(
                 "detail": r.detail,
             }
             for r in results
+            if r.enabled_override is not None
         ],
         [t.executor_id for t in config.targets],
     )

@@ -515,3 +515,14 @@ def test_spend_and_spend_summary_redact_run_id_filter(store) -> None:
     store.record_usage(100.0, "e", "s", raw_run, 10, 5, 0.5, "done", cost_status="reported")
     assert abs(store.spend(0.0, run_id=raw_run) - 0.5) < 1e-9
     assert abs(store.spend_summary(0.0, run_id=raw_run).total_usd - 0.5) < 1e-9
+
+
+def test_renew_lease_rejects_expired_and_recent_stops_excludes_reserved(store) -> None:
+    store.create_session("s-exp", "exp", "/tmp")
+    assert store.acquire_lease("s-exp", "owner-a", 10.0, 0.0) is True
+    assert store.renew_lease("s-exp", "owner-a", 500.0, now_ts=15.0) is False
+    assert store.renew_lease("s-exp", "owner-a", 500.0, now_ts=5.0) is True
+
+    store.record_usage(100.0, "e1", "s-exp", None, 1, 1, 0.0, "quota")
+    store.reserve_usage(101.0, "e1", "s-exp", None)
+    assert store.recent_stops("e1", 0.0) == ["quota"]

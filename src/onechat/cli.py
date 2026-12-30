@@ -279,7 +279,7 @@ def chat(
     config_path: Path | None = _CONFIG_OPT,
 ) -> None:
     """REPL: one conversation over many backends. /exit to leave."""
-    client = AsfClient(config_path=config_path)
+    client = _client(config_path)
     resolved_wd = workdir.resolve()
     has_git = (resolved_wd / ".git").exists()
     capability = "code" if (code if code is not None else has_git) else "chat"

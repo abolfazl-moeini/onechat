@@ -120,7 +120,10 @@ class Router:
         while True:
             await asyncio.sleep(self.lease_renew_s)
             try:
-                still_owned = self.store.renew_lease(session_id, owner, self._clock() + LEASE_TTL_S)
+                now = self._clock()
+                still_owned = self.store.renew_lease(
+                    session_id, owner, now + LEASE_TTL_S, now_ts=now
+                )
             except Exception:
                 still_owned = False
             if not still_owned:
@@ -144,7 +147,8 @@ class Router:
             ttl,
             self._usable,
         )
-        roles = self._eligible_roles(roles, need, tier, specs)
+        if need.allow_fallback:
+            roles = self._eligible_roles(roles, need, tier, specs)
         sess = self.store.get_session(session_id) or {}
         wd = Path(str(sess["workdir"])) if sess.get("workdir") else None
         cands, eligible, _, eff_need = select_candidates(

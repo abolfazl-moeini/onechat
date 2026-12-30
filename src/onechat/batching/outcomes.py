@@ -14,7 +14,9 @@ if TYPE_CHECKING:
     from .store import BatchStore
 
 EXPIRED_STATES = {"expired", "JOB_STATE_EXPIRED", "cancelled", "JOB_STATE_CANCELLED"}
-TERMINAL_STATES = frozenset({JobState.COMPLETED, JobState.PARTIAL_FAILED, JobState.EXPIRED})
+TERMINAL_STATES = frozenset(
+    {JobState.COMPLETED, JobState.PARTIAL_FAILED, JobState.EXPIRED, JobState.FAILED}
+)
 
 
 def synthesize_missing(

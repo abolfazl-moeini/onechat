@@ -192,3 +192,15 @@ def test_redact_pem_and_two_pass_json() -> None:
     assert "private material" not in encoded and token not in encoded
     assert json.loads(encoded)["nested"][0] == "[REDACTED]"
     assert redact_tree(cleaned) == cleaned
+
+
+def test_redact_diagnostic_masks_single_quoted_dict_keys() -> None:
+    from onechat.redact import redact_diagnostic
+
+    raw = (
+        "{'Authorization': 'Basic dXNlcjpwYXNz', 'x-api-key': 'secret-key-999', "
+        "'access_token': 'tok_secret_12345', 'password': 'my-db-password'}"
+    )
+    cleaned = redact_diagnostic(raw)
+    for leaked in ("dXNlcjpwYXNz", "secret-key-999", "tok_secret_12345", "my-db-password"):
+        assert leaked not in cleaned

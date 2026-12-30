@@ -179,6 +179,7 @@ async def _run_summarize_turn(
     reservation = quota.reserve(spec, "", run_id)
     if reservation is None:
         return None, RuntimeError("no summarizer quota slot")
+    started_at = quota._clock() if hasattr(quota, "_clock") else None
     try:
         result = await executors[spec.id].run(req)
     except Exception as exc:
@@ -193,6 +194,7 @@ async def _run_summarize_turn(
         all_specs=list(config.executors),
         profiles=config.profiles,
         usage_id=reservation,
+        started_at=started_at,
     )
     if result.stop.value != "done" or not result.text:
         return None, RuntimeError(result.error or result.stop.value)

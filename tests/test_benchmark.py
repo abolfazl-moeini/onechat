@@ -326,3 +326,12 @@ def test_benchmark_rejects_lookalike_endpoints(base_url: str) -> None:
         api_key_env="K",
     )
     assert _target_is_proxy_backed(target, cfg, {"api-main": spec}) is not None
+
+
+def test_invalid_benchmark_target_does_not_disable_unprobed_executor() -> None:
+    from onechat.benchmark import _invalid_target
+
+    target = BenchmarkTarget(executor_id="codex-main", model="m")
+    res = _invalid_target(target, "not proxy backed")
+    assert res.status == "error"
+    assert res.enabled_override is None

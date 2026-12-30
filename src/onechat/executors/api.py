@@ -19,13 +19,14 @@ import time
 import weakref
 from collections.abc import Callable
 from datetime import UTC, datetime
+from typing import Any
 
 import openai
 
 from ..contracts import Event, ExecutorSpec, OnEvent, Stop, TurnRequest, TurnResult, Usage
 from ..model_match import sanitize_served_model, served_model_reason
 from ..quota import parse_retry_after
-from ..redact import make_diagnostic_redactor
+from ..redact import make_diagnostic_redactor, make_redactor
 from ..transport import classify_transport_error
 
 _GROQ_DURATION_RE = re.compile(r"(\d+(?:\.\d+)?)(h|ms|m|s)")  # longest unit first: ms before m
@@ -117,6 +118,7 @@ class ApiExecutor:
         self._stale_clients: list[object] = []
         self._remember_key()
         self._redact = self._make_redactor()
+        self._public_redact = self._make_public_redactor()
 
     def _remember_key(self) -> None:
         key = os.environ.get(self.spec.api_key_env or "") or ""
@@ -125,6 +127,11 @@ class ApiExecutor:
 
     def _make_redactor(self) -> Callable[[str], str]:
         return make_diagnostic_redactor(
+            [self.spec.api_key_env] if self.spec.api_key_env else [], self._key_snapshots
+        )
+
+    def _make_public_redactor(self) -> Callable[[str], str]:
+        return make_redactor(
             [self.spec.api_key_env] if self.spec.api_key_env else [], self._key_snapshots
         )
 
@@ -145,9 +152,10 @@ class ApiExecutor:
         key_hash = self._current_key_hash()
         if self._client is None or not same_loop or self._key_hash != key_hash:
             if self._client is not None:
-                self._stale_clients.append(self._client)
+                self._retire_client(self._client)
             self._client = self._client_factory(self.spec)
             self._redact = self._make_redactor()
+            self._public_redact = self._make_public_redactor()
         self._loop_ref = new_ref
         self._key_hash = key_hash
         return self._client
@@ -171,13 +179,36 @@ class ApiExecutor:
 
     async def run(self, req: TurnRequest, on_event: OnEvent | None = None) -> TurnResult:
         start = time.monotonic()
+        state: dict[str, Any] = {
+            "texts": [],
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cost_usd": None,
+            "cache_read": 0,
+            "record_id": None,
+            "served": None,
+        }
         try:
             async with asyncio.timeout(req.timeout_s):  # wall clock over create+consume
                 stream = await self._create_with_fallback(req)
-                return await self._consume(stream, on_event, start, req)
+                return await self._consume(stream, on_event, start, req, state)
         except Exception as exc:  # noqa: BLE001 - Plan 02 §2: run() never raises
-            result = self._classify_exception(exc, start)
-            return _stamp_served(result, None, _exc_had_call(exc, result))
+            partial_text = self._public_redact("".join(state["texts"]))
+            partial_usage = self._usage(
+                state["input_tokens"],
+                state["output_tokens"],
+                state["cost_usd"],
+                state["cache_read"],
+                state["record_id"],
+            )
+            result = self._classify_exception(exc, start, text=partial_text, usage=partial_usage)
+            served = state["served"]
+            had = (
+                True
+                if (state["texts"] or state["output_tokens"] > 0)
+                else _exc_had_call(exc, result)
+            )
+            return _stamp_served(result, served, had)
 
     def _classify_exception(
         self,
@@ -251,9 +282,14 @@ class ApiExecutor:
         return [{"role": "user", "content": req.prompt}]
 
     async def _consume(
-        self, stream: object, on_event: OnEvent | None, start: float, req: TurnRequest
+        self,
+        stream: object,
+        on_event: OnEvent | None,
+        start: float,
+        req: TurnRequest,
+        state: dict[str, Any] | None = None,
     ) -> TurnResult:
-        texts: list[str] = []
+        texts: list[str] = state["texts"] if state is not None else []
         text_chars = 0
         input_tokens = output_tokens = 0
         cost_usd: float | None = None
@@ -265,6 +301,8 @@ class ApiExecutor:
             async for chunk in stream:  # type: ignore[union-attr]
                 if served is None:
                     served = sanitize_served_model(getattr(chunk, "model", None))
+                    if state is not None:
+                        state["served"] = served
                 choices = getattr(chunk, "choices", None) or []
                 if choices:
                     fr = getattr(choices[0], "finish_reason", None)
@@ -277,7 +315,7 @@ class ApiExecutor:
                         text_chars += len(delta)
                         if on_event:
                             with contextlib.suppress(Exception):
-                                on_event(Event(kind="text", text=delta))
+                                on_event(Event(kind="text", text=self._public_redact(delta)))
                 usage = getattr(chunk, "usage", None)
                 if usage is not None:
                     input_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
@@ -287,16 +325,29 @@ class ApiExecutor:
                     rid = getattr(chunk, "id", None)
                     if rid:
                         record_id = str(rid)
+                    if state is not None:
+                        state["input_tokens"] = input_tokens
+                        state["output_tokens"] = output_tokens
+                        state["cost_usd"] = cost_usd
+                        state["cache_read"] = cache_read
+                        state["record_id"] = record_id
         except Exception as exc:  # noqa: BLE001 - classify with preserved text/usage (M-14)
             err_res = self._classify_exception(
                 exc,
                 start,
-                text="".join(texts),
+                text=self._public_redact("".join(texts)),
                 usage=self._usage(input_tokens, output_tokens, cost_usd, cache_read, record_id),
             )
             had = True if (any(texts) or output_tokens > 0) else _exc_had_call(exc, err_res)
             return _stamp_served(err_res, served, had)
-        text = "".join(texts)
+        finally:
+            close = getattr(stream, "close", None)
+            if callable(close):
+                with contextlib.suppress(Exception):
+                    res = close()
+                    if asyncio.iscoroutine(res):
+                        await res
+        text = self._public_redact("".join(texts))
         usage_obj = self._usage(input_tokens, output_tokens, cost_usd, cache_read, record_id)
         if finish_reason == "content_filter":
             return _stamp_served(

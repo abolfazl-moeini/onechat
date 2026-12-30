@@ -270,9 +270,11 @@ async def maybe_compact(
     summary = (await summarize(previous + "\n" + _full_turns_block(batch))).strip()
     if not summary:
         return None
-    if len(summary) > cfg.brief_max_chars:
-        # H-07: a truncated summary cannot represent every turn in `batch`; advancing
-        # summary_upto would silently discard the unseen remainder. Keep the old summary
+    fixed = len(SUMMARY_PREAMBLE) + len(SUMMARY_OPEN) + len(SUMMARY_CLOSE)
+    max_stored = max(cfg.brief_max_chars // 2 - fixed, 0)
+    if len(_escape_summary(summary)) > max_stored:
+        # H-07: a summary that consumers would truncate cannot represent every turn in `batch`;
+        # advancing summary_upto would silently discard the unseen remainder. Keep the old summary
         # (the handoff budget still bounds context) rather than claiming those turns were
         # summarized.
         return None

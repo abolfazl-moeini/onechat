@@ -70,7 +70,8 @@ _DIAGNOSTIC_KEYS = (
     r"password|passwd|client_secret|clientSecret|api_key|apiKey|apikey|secret|token"
 )
 _QUOTED_VALUE = re.compile(
-    rf"""(?<![A-Za-z0-9_-])("?(?:{_DIAGNOSTIC_KEYS})"?\s*[:=]\s*)"""
+    rf"""(?<![A-Za-z0-9_-])((?:"(?:{_DIAGNOSTIC_KEYS})"|'(?:{_DIAGNOSTIC_KEYS})'|"""
+    rf"""(?:{_DIAGNOSTIC_KEYS}))\s*[:=]\s*)"""
     r"""("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')""",
     re.IGNORECASE,
 )

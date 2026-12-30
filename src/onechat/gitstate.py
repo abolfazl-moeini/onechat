@@ -135,6 +135,17 @@ async def async_git_state(workdir: Path, max_chars: int = MAX_CHARS) -> str:
     return "\n".join(p for p in parts if p)[:max_chars]
 
 
+async def _kill_proc_group(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is not None:
+        return
+    with contextlib.suppress(ProcessLookupError, OSError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    with contextlib.suppress(ProcessLookupError, OSError):
+        proc.kill()
+    with contextlib.suppress(Exception):
+        await proc.wait()
+
+
 async def _git_capture(
     args: list[str],
     workdir: Path,
@@ -152,12 +163,12 @@ async def _git_capture(
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
             env=_git_env(),
+            start_new_session=True,
         )
     except (OSError, subprocess.SubprocessError):
         return 1, b""
     if proc.stdout is None:  # defensive: PIPE was requested, so this never happens
-        with contextlib.suppress(Exception):
-            proc.kill()
+        await _kill_proc_group(proc)
         return 1, b""
     try:
         async with asyncio.timeout(timeout):  # one global bound, not per read
@@ -173,13 +184,14 @@ async def _git_capture(
             if budget <= 0:  # budget exhausted: is there more? (a short read is not overrun)
                 overrun = bool(await proc.stdout.read(1))
                 if overrun:  # a huge repository must not exhaust memory: keep the prefix
-                    proc.kill()
-            await proc.wait()
+                    await _kill_proc_group(proc)
+            if not overrun:
+                await proc.wait()
         rc = (0 if allow_truncated else 1) if overrun else int(proc.returncode or 0)
         return rc, b"".join(chunks)
+    except asyncio.CancelledError:
+        await _kill_proc_group(proc)
+        raise
     except (TimeoutError, OSError, subprocess.SubprocessError):
-        with contextlib.suppress(ProcessLookupError, OSError):
-            proc.kill()
-        with contextlib.suppress(Exception):
-            await proc.wait()
+        await _kill_proc_group(proc)
         return 1, b""

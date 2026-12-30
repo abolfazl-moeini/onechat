@@ -259,8 +259,10 @@ def _filter_model(
 def _filter_role(
     cands: list[ExecutorSpec], need: Need, roles: dict[str, str] | None
 ) -> list[ExecutorSpec]:
-    if not roles or not need.role or need.role not in roles or need.executor_id:
+    if not need.role or need.executor_id:
         return cands
+    if not roles or need.role not in roles:
+        return [] if not need.allow_fallback else cands
     target = roles[need.role]
     matching = [
         s

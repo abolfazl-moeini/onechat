@@ -76,7 +76,7 @@ VALID_TRANSITIONS: dict[JobState, frozenset[JobState]] = {
     JobState.PARTIAL_FAILED: frozenset({JobState.PARSED}),
     JobState.EXPIRED: frozenset({JobState.PARSED, JobState.RESUMED}),
     JobState.PARSED: frozenset({JobState.RESUMED}),
-    JobState.FAILED: frozenset({JobState.RESUMED}),
+    JobState.FAILED: frozenset({JobState.PARSED, JobState.RESUMED}),
     JobState.CANCELLED: frozenset(),
     JobState.RESUMED: frozenset(),
 }

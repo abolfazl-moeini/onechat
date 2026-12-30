@@ -95,19 +95,22 @@ def record_parsed_results(
         store._conn.execute("BEGIN IMMEDIATE")
         try:
             job = _leased_job(store, batch_id, owner)
-            for res, cost in parsed_rows:
-                total_cost += cost
-                rows_in, rows_out = _usage_totals(res.usage)
-                total_in += rows_in
-                total_out += rows_out
-                _update_item(store, batch_id, res, cost)
-            cas = store._conn.execute(
-                "UPDATE batch_jobs SET total_cost_usd=?, usage_recorded=1, updated_at=? "
-                "WHERE batch_id=? AND lease_owner=? AND usage_recorded=0",
-                (total_cost, utcnow_iso(), batch_id, owner),
-            )
-            if cas.rowcount == 1:
-                _insert_usage(store, job, batch_id, ts, total_in, total_out, total_cost)
+            if int(job["usage_recorded"]) == 0:
+                for res, cost in parsed_rows:
+                    total_cost += cost
+                    rows_in, rows_out = _usage_totals(res.usage)
+                    total_in += rows_in
+                    total_out += rows_out
+                    _update_item(store, batch_id, res, cost)
+                cas = store._conn.execute(
+                    "UPDATE batch_jobs SET total_cost_usd=?, usage_recorded=1, updated_at=? "
+                    "WHERE batch_id=? AND lease_owner=? AND usage_recorded=0",
+                    (total_cost, utcnow_iso(), batch_id, owner),
+                )
+                if cas.rowcount == 1:
+                    _insert_usage(store, job, batch_id, ts, total_in, total_out, total_cost)
+            else:
+                total_cost = float(job["total_cost_usd"] or 0.0)
             store._conn.commit()
         except Exception:
             store._conn.rollback()

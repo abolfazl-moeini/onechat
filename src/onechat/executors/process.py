@@ -264,18 +264,24 @@ class AsyncProcessRunner:
                     raw, _, buf = buf.partition(b"\n")
                 else:  # pathological unterminated line: emit capped chunk, keep memory bounded
                     raw, buf = buf[:MAX_LINE_BYTES], buf[MAX_LINE_BYTES:]
-                if budget is not None and budget[0] <= 0:
-                    continue
                 line = raw.decode("utf-8", errors="replace").rstrip("\r")
-                if budget is not None:
-                    budget[0] -= len(raw) + 1
-                sink.append(line)
+                if budget is not None and budget[0] <= 0:
+                    sink.append(line[:4096])
+                    if len(sink) > 50:
+                        del sink[:-50]
+                else:
+                    if budget is not None:
+                        budget[0] -= len(raw) + 1
+                    sink.append(line)
                 on_line(line)
         if buf:
-            if budget is not None and budget[0] <= 0:
-                return
             line = buf.decode("utf-8", errors="replace").rstrip("\r")
-            sink.append(line)
+            if budget is not None and budget[0] <= 0:
+                sink.append(line[:4096])
+                if len(sink) > 50:
+                    del sink[:-50]
+            else:
+                sink.append(line)
             on_line(line)
 
     async def _pump_stderr(
@@ -317,8 +323,7 @@ class AsyncProcessRunner:
                 return
             os.killpg(proc.pid, signal.SIGTERM)
             await asyncio.sleep(0.2)
-            if proc.returncode is None and os.getpgid(proc.pid) == proc.pid:
-                os.killpg(proc.pid, signal.SIGKILL)
+            os.killpg(proc.pid, signal.SIGKILL)
         if getattr(proc, "returncode", None) is None:
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(proc.wait(), timeout=1)
