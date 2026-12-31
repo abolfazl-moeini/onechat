@@ -9,6 +9,9 @@
 
 **The Solution:** `onechat` gives you **one persistent chat session that survives AI backend switches**. It automatically detects quota/auth/timeout failures, places the failing backend on cooldown, generates a compact handoff brief (plus current git state), and continues the exact same conversation on the next available CLI agent or OpenAI-compatible API.
 
+> **TL;DR — Connect Custom MCP to Gemini (`Gemini.app` / Gemini CLI):**
+> Want Gemini to call your local `onechat` pool (Claude Code, Codex, OpenCode, APIs) directly as a local `stdio` MCP? Jump to [**Connect Custom MCP to Gemini (TL;DR)**](#connect-custom-mcp-to-gemini-tldr).
+
 ---
 
 ## Supported Backends
@@ -225,24 +228,83 @@ print(f"[{reply2.executor_id}] {reply2.text}")
 
 ---
 
-## Local MCP Server (`Gemini.app` / stdio)
+## Connect Custom MCP to Gemini (TL;DR)
 
-Expose `onechat` as a local `stdio` MCP server (no Docker, tunnel, or OAuth required) with 5 tools: `onechat_ask`, `onechat_sessions_list`, `onechat_session_show`, `onechat_executors_list`, and `onechat_explain`.
+Expose `onechat` to **`Gemini.app`** (macOS / Windows) or **Gemini CLI** as a zero-dependency local `stdio` MCP server — **no Docker, no tunnel, no OAuth, no open port**.
+
+### 1. Get the absolute `onechat` path (important for GUI apps)
+
+GUI apps like `Gemini.app` start with a minimal `PATH` and often cannot find `~/.local/bin/onechat`. Resolve the full path once:
+
+```bash
+# macOS / Linux
+which onechat          # e.g. /Users/you/.local/bin/onechat
+
+# Windows (PowerShell)
+(Get-Command onechat).Source   # e.g. C:\Users\you\.local\bin\onechat.exe
+```
+
+### 2. Import JSON into `Gemini.app`
+
+Open **`Gemini.app` → Settings → Connected Apps → Custom Apps → Add custom app → Local MCP → Import JSON Config**, and paste (replacing paths with yours):
 
 ```json
 {
   "mcpServers": {
     "onechat": {
-      "command": "onechat",
-      "args": ["mcp", "--allow-root", "/Users/you/Dev"]
+      "command": "/Users/you/.local/bin/onechat",
+      "args": [
+        "mcp",
+        "--allow-root", "/Users/you/Dev",
+        "--default-workdir", "/Users/you/Dev",
+        "--timeout", "300"
+      ],
+      "env": {
+        "ONECHAT_ALLOW_UNSAFE": "1"
+      }
     }
   }
 }
 ```
 
-Import this JSON in `Gemini.app` via **Settings → Connected Apps → Custom Apps → Add custom app → Local MCP → Import JSON Config**.
+- **`--allow-root` (repeatable):** Restricts every tool `workdir` to those directory trees (fail-closed). Always set this.
+- **`--default-workdir`:** Fallback directory when a tool call omits `workdir` (must be inside `--allow-root` if set).
+- **`--config` (optional):** Custom path to `config.yaml` (defaults to `~/.onechat/config.yaml`).
+- **`ONECHAT_ALLOW_UNSAFE: "1"` (optional):** Packaged CLI profiles require interactive approval by default; omit this `env` block for read-only/chat use, or include it explicitly for unattended file edits via `capability="code"`.
+- **No global install?** Set `"command": "/path/to/uvx"` and `"args": ["--from", "onechat-cli", "onechat", "mcp", "--allow-root", "/Users/you/Dev"]`.
 
-> Note: Packaged CLI profiles are approval-required by default. For unattended file edits via `onechat_ask` with `capability="code"`, set `ONECHAT_ALLOW_UNSAFE=1` explicitly in the MCP server `env`.
+### 3. Connect to Gemini CLI (optional)
+
+Add the exact same `"mcpServers"` entry to `~/.gemini/settings.json`, or register via CLI:
+
+```bash
+gemini mcp add onechat -- "$(which onechat)" mcp --allow-root "$HOME/Dev" --default-workdir "$HOME/Dev"
+```
+
+### 4. Verify in 5 seconds (local stdio smoke test)
+
+```bash
+printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"smoke","version":"1.0"}}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n' \
+  | onechat mcp --allow-root "$PWD" --default-workdir "$PWD"
+```
+
+Expected output: JSON-RPC responses with `serverInfo.name = "onechat"` and the 5 tools below.
+
+### 5. AI Agent Cheat Sheet (MCP Tool Reference)
+
+| Tool | Purpose | Key Parameters |
+|---|---|---|
+| `onechat_ask` | Run one turn with persistent session & automatic failover | `prompt` *(required)*, `workdir`, `session_id` / `new_session`, `capability` (`auto`\|`chat`\|`code`), `tier`, `executor`, `role`, `model`, `skills`, `allow_fallback`, `timeout_s` |
+| `onechat_sessions_list` | List recent sessions | `limit` (1–100), `workdir` |
+| `onechat_session_show` | Inspect a session's summary & recent turns | `session_id` *(required)*, `limit` (1–100) |
+| `onechat_executors_list` | Show configured executors, cooldowns, and usage | *(none)* |
+| `onechat_explain` | Dry-run routing decision without calling a model | `prompt` *(required)*, `workdir`, `role`, `tier`, `capability`, `skills` |
+
+**Rules for AI agents calling `onechat` MCP:**
+1. Always pass `workdir` inside `--allow-root` (or rely on `--default-workdir`).
+2. Omit `session_id` to continue the latest session for that `workdir`; pass `session_id` to target a specific session, or `new_session: true` to start fresh (never set both).
+3. Pass `capability: "code"` (or `role: "builder"`) when requesting file edits; use `onechat_explain` first to verify routing if unsure.
+4. Set `allow_fallback: false` together with `executor` or `model` when strict backend pinning is required.
 
 ---
 

@@ -27,6 +27,18 @@ uv run onechat explain "your prompt" --workdir .
 `tests/conftest.py` isolates `HOME`/config env vars and disables the network for the default
 suite. Never make the default suite depend on a developer's real `~/.onechat` state.
 
+## Custom MCP → Gemini (TL;DR)
+
+- **Server entrypoint:** `onechat mcp --allow-root <dir> [--allow-root <dir2>] [--default-workdir <dir>] [--config <yaml>] [--timeout 300]` (local `stdio` JSON-RPC; no port/OAuth).
+- **`Gemini.app` import path:** **Settings → Connected Apps → Custom Apps → Add custom app → Local MCP → Import JSON Config** with:
+  ```json
+  {"mcpServers":{"onechat":{"command":"/abs/path/to/onechat","args":["mcp","--allow-root","/abs/projects","--default-workdir","/abs/projects"],"env":{"ONECHAT_ALLOW_UNSAFE":"1"}}}}
+  ```
+- **GUI `PATH` gotcha:** Always put the absolute binary path (`which onechat` / `(Get-Command onechat).Source`) in `"command"` — GUI apps often omit `~/.local/bin`. Omit `ONECHAT_ALLOW_UNSAFE` if read-only/chat only; set `"1"` only when unattended `capability="code"` edits are intended.
+- **Gemini CLI:** Same `mcpServers` block in `~/.gemini/settings.json` (or `gemini mcp add onechat -- "$(which onechat)" mcp --allow-root ...`).
+- **5 MCP tools:** `onechat_ask`, `onechat_sessions_list`, `onechat_session_show`, `onechat_executors_list`, `onechat_explain`. Every `workdir` is fail-closed against `--allow-root`; `session_id` and `new_session` are mutually exclusive.
+- **Smoke test:** `printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"smoke","version":"1.0"}}}\n' | uv run onechat mcp --allow-root "$PWD"`
+
 ## Architecture map
 
 | Module | Responsibility |
