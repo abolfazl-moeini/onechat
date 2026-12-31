@@ -311,7 +311,7 @@ def advance_native(
             store.set_native(
                 session_id, spec.id, str(native["native_id"]), assistant_idx, owner=owner
             )
-    elif spec.kind == "cli":
+    elif spec.kind in ("cli", "gemini_desktop"):
         msg = f"warning: {spec.id} returned no native_session_id on fresh turn in {session_id}"
         logger.warning(msg)
         warnings.append(msg)

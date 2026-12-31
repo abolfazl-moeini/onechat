@@ -83,6 +83,12 @@ def _print_executors(client: AsfClient, echo: Callable[[str], None]) -> bool:
             extras.append(f"exclude_skills={','.join(sorted(spec.exclude_skills))}")
         if spec.reasoning_effort:
             extras.append(f"effort={spec.reasoning_effort}")
+        if spec.kind == "gemini_desktop":
+            from .executors.gemini_desktop import resolve_compiler
+            from .executors.gemini_desktop.win_compat import gemini_app_installed
+
+            extras.append(f"app={'yes' if gemini_app_installed() else 'no'}")
+            extras.append(f"compiler={'yes' if resolve_compiler() else 'no'}")
         suffix = f" {' '.join(extras)}" if extras else ""
         echo(
             f"{spec.id}: kind={spec.kind} tier={int(spec.tier)} "

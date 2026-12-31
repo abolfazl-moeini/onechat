@@ -246,6 +246,19 @@ class Router:
                     run_id,
                 )
             failed.append(spec.id)
+            if (
+                spec.kind == "gemini_desktop"
+                and eff_need.capability == Capability.CODE
+                and result.transport_hint == "unconfirmed_stop"
+            ):
+                self._emit(
+                    on_event,
+                    Event(
+                        kind="status",
+                        text=f"{spec.id}: stop unconfirmed; refusing concurrent code fallback",
+                    ),
+                )
+                break
             self._emit(on_event, Event(kind="status", text=f"{spec.id}: {result.stop} → next"))
         raise NoExecutorAvailable(retry_at=self.quota.earliest_available(eligible))
 

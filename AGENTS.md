@@ -37,7 +37,7 @@ suite. Never make the default suite depend on a developer's real `~/.onechat` st
 | `quota.py` / `store.py` | Atomic usage reservations, rolling limits, cooldowns; SQLite WAL persistence, leases, turns, usage |
 | `router.py` / `router_helpers.py` | Turn lifecycle, failover, lease renewal/fencing, request construction, compaction, benchmark promotion |
 | `handoff.py` | Bounded handoff briefs, API message history, compaction |
-| `executors/` | `process.py` subprocess lifecycle; `cli.py` profile argv; `api.py` OpenAI streams; parsers |
+| `executors/` | `process.py` subprocess lifecycle; `cli.py` profile argv; `api.py` OpenAI streams; `gemini_desktop/` cross-platform native Gemini Desktop (macOS AX / Windows UIA); parsers |
 | `sdk.py` | `OneChatClient` / `Session` public API |
 | `cli.py`, `cli_repl.py`, `cli_doctor.py` | Typer entry points, REPL, diagnostics |
 | `mcp_server.py` | Zero-dep stdio MCP server (`initialize`/`tools/list`/`tools/call`) for `Gemini.app` and local MCP clients |
@@ -87,6 +87,12 @@ suite. Never make the default suite depend on a developer's real `~/.onechat` st
   variant only when the model does not already carry one.
 - Update `docs/compat.md` when a profile/parser changes. Recapture fixtures with
   `scripts/capture_cli.py`; never commit raw credentials or unsanitized environment values.
+- Gemini Desktop uses one composer lock per private state directory and caches compiled helper
+  binaries in a separate OS-private cache directory (`default_helper_cache_dir`). Reject
+  state/cache overlap with workdir or connected mounts, keep native account, conversation and
+  folder checks on both platforms, and refuse concurrent `code` fallback when a dispatched turn's
+  stop cannot be confirmed (`transport_hint="unconfirmed_stop"`). Only a verified backup card
+  may be dismissed by the executor. IPC files are plaintext and cleanup is per turn.
 - API `base_url` must be HTTPS except loopback HTTP (or explicit
   `ONECHAT_ALLOW_INSECURE_HTTP=1`).
 

@@ -21,6 +21,7 @@
 | **OpenCode** (`opencode`) | CLI | `opencode` | Multi-provider CLI + model routing |
 | **Qwen Code** (`qwen`) | CLI | `qwen` | Stream JSON + session resume |
 | **OpenAI-compatible APIs** | API | `kind: api` | Groq, OpenRouter, DeepSeek, Cerebras, local vLLM/Ollama |
+| **Gemini Desktop** | `gemini_desktop` | macOS AX / Windows UIA | Task Mode and connected folders. Windows runtime verification pending. |
 | **Additional CLI profiles** | CLI | `agy`, `autoclaw`, `workbuddy`, `qoder`, `zcode` | Built-in YAML profiles + custom `~/.onechat/profiles/*.yaml` |
 
 ---
@@ -242,3 +243,30 @@ Expose `onechat` as a local `stdio` MCP server (no Docker, tunnel, or OAuth requ
 Import this JSON in `Gemini.app` via **Settings → Connected Apps → Custom Apps → Add custom app → Local MCP → Import JSON Config**.
 
 > Note: Packaged CLI profiles are approval-required by default. For unattended file edits via `onechat_ask` with `capability="code"`, set `ONECHAT_ALLOW_UNSAFE=1` explicitly in the MCP server `env`.
+
+---
+
+## Gemini Desktop Backend (macOS & Windows)
+
+Drive the native **Gemini Desktop** app's Task Mode directly from `onechat` (no API key, no cookies, no clipboard clobbering, no private macOS frameworks). It compiles a tiny zero-dependency native helper on first use into a dedicated OS-private cache directory (`~/Library/Caches/onechat/gemini-desktop/bin/` on macOS via `swiftc`, or `%LOCALAPPDATA%\onechat\gemini-desktop-cache\bin\` on Windows via built-in `.NET Framework 4.8 csc.exe`):
+
+```yaml
+executors:
+  - id: gemini-desktop
+    kind: gemini_desktop
+    model: neon
+    family: google
+    tier: 3
+    cost: subscription
+    capabilities: [chat, code]
+```
+
+**Requirements:**
+- **macOS 15+:** `/Applications/Gemini.app` signed in with Task Mode + Connected Folders configured once in Settings, main window open with the sidebar visible, and Accessibility permission granted to your terminal/host app.
+- **Windows 11 (24H2+):** `%LOCALAPPDATA%\Google\Gemini\Gemini.exe` signed in with Task Mode + Connected Folders configured, main window un-minimized with the sidebar expanded.
+- Native Swift/C# helper sources under `src/onechat/executors/gemini_desktop/` are adapted from MIT-licensed `judygirlsuper/GeminiAgent` (license preserved at `LICENSE.GeminiAgent`), extended with bilingual `dismiss-backup-prompt` handling and pre-followup idle synchronization.
+- Windows live verification checklist & handoff guide: [docs/gemini-desktop-windows-handoff.md](docs/gemini-desktop-windows-handoff.md).
+
+Use a trusted connected folder. The app reads the plaintext task from `.onechat-gemini-ipc/<turn_id>/prompt.md` under that folder and writes `result.md` there. Onechat removes those files on normal completion, errors and cancellation. A crash or filesystem error can leave files behind. A completion marker detects incomplete responses but cannot authenticate a writer with access to the folder.
+
+Desktop turns sharing a state directory run one at a time. Keep `desktop_state_dir` private, absolute and outside connected folders; compiled helper binaries stay in the separate OS-private cache directory. Fresh slot creation runs one lightweight initialization turn before submitting the first user prompt. Gemini uses the model selected in its UI (so strict model pins with `allow_fallback=False` exclude `gemini_desktop`, while explicit executor pins still work). Onechat reports the observed model when available. The helper can continue past a verified backup-limit card without a backup. Tool approvals remain manual.

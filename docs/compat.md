@@ -15,6 +15,7 @@ flags were read from the local `--help` output but no live end-to-end capture ex
 | `qoder` | `ai-driver` | unverified | unverified | `claude_stream_json` | desktop bridge |
 | `zcode` | `ai-driver` | unverified | unverified | `claude_stream_json` | desktop bridge |
 | `autoclaw` | `ai-driver` | unverified | unverified | `claude_stream_json` | desktop bridge |
+| `gemini_desktop` | `Gemini.app` / `Gemini.exe` | verified (macOS AX); experimental (Windows UIA) | verified (macOS); pending (Windows) | native AX/UIA + `.onechat-gemini-ipc` | Task Mode desktop backend |
 
 ## Safety notes
 

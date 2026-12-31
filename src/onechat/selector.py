@@ -143,7 +143,7 @@ def order_candidates(
             and cost_allowed(s)
         ]
         if not need.allow_fallback:
-            return pinned
+            return _filter_model(pinned, need.model, strict=True) if need.model else pinned
         if pinned:
             rest = [
                 s
@@ -252,7 +252,8 @@ def _filter_model(
     sub = [s for s in cands if s not in exact and any(m_lower in k for k in keys(s))]
     matching = exact + sub
     if strict:
-        return matching
+        # Desktop executors cannot programmatically enforce a model pin (UI controls model).
+        return [s for s in matching if s.kind != "gemini_desktop"]
     return matching + [s for s in cands if s not in matching] if matching else cands
 
 

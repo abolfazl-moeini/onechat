@@ -329,6 +329,8 @@ def _int_setting(data: dict, key: str, default: int, minimum: int) -> int:
 def _expand_env(spec: ExecutorSpec, home: Path) -> ExecutorSpec:
     data = spec.model_dump()
     data["env"] = {k: _expand_tilde(v, home) for k, v in spec.env.items()}
+    if spec.desktop_state_dir is not None:
+        data["desktop_state_dir"] = _expand_tilde(spec.desktop_state_dir, home)
     data["capabilities"] = sorted(c.value for c in spec.capabilities)
     return ExecutorSpec(**data)
 

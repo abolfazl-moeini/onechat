@@ -104,7 +104,7 @@ class ExecutorSpec(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     id: str
-    kind: Literal["cli", "api"]
+    kind: Literal["cli", "api", "gemini_desktop"]
     profile: str | None = None
     model: str
     model_key: str | None = None
@@ -120,6 +120,7 @@ class ExecutorSpec(BaseModel):
     inherit_env: bool = False
     base_url: str | None = None
     api_key_env: str | None = None
+    desktop_state_dir: str | None = None
     limits: Limits = Field(default_factory=Limits)
     priority: int = 100
     enabled: bool = True
@@ -161,6 +162,20 @@ class ExecutorSpec(BaseModel):
             raise ValueError("cli executor requires a profile")
         if self.kind == "cli" and not self.capabilities:
             raise ValueError("cli executor requires at least one capability")
+        if self.desktop_state_dir is not None and (
+            self.kind != "gemini_desktop"
+            or not Path(self.desktop_state_dir).expanduser().is_absolute()
+        ):
+            raise ValueError("desktop_state_dir requires a desktop executor and absolute path")
+        if self.kind == "gemini_desktop":
+            if not self.capabilities:
+                raise ValueError("gemini_desktop executor requires at least one capability")
+            if any(v is not None for v in (self.profile, self.base_url, self.api_key_env)):
+                raise ValueError(
+                    "gemini_desktop executor must not set profile, base_url, or api_key_env"
+                )
+            if self.reasoning_effort is not None:
+                raise ValueError("gemini_desktop executor does not support reasoning_effort")
         if self.kind == "api":
             if not self.base_url or not self.api_key_env:
                 raise ValueError("api executor requires base_url and api_key_env")

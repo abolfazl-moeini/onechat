@@ -1,0 +1,2029 @@
+import Cocoa
+import ApplicationServices
+import Darwin
+import Foundation
+import SQLite3
+
+// MARK: - CLI Argument Parsing Helpers
+
+let cliArgs = Array(CommandLine.arguments.dropFirst())
+let tStart = CFAbsoluteTimeGetCurrent()
+
+func sanitizeHostAppEnvHint(_ raw: String?) -> String {
+    guard let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else {
+        return ""
+    }
+    let base = URL(fileURLWithPath: s).lastPathComponent
+    let cleaned = String(base.unicodeScalars.filter { $0.value >= 0x20 && $0.value < 0x7F })
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    if cleaned.isEmpty || cleaned.lowercased().hasPrefix("python") {
+        return ""
+    }
+    return String(cleaned.prefix(64))
+}
+
+func detectResponsibleHostApp(envHint: String? = ProcessInfo.processInfo.environment["GEMINI_AGENT_HOST_APP"]) -> String {
+    var curPid = getppid()
+    var outermostApp = ""
+    var fallbackProc = ""
+    for _ in 0..<14 {
+        if curPid <= 1 { break }
+        var matchedApp = ""
+        if let app = NSRunningApplication(processIdentifier: curPid),
+           let url = app.bundleURL, url.pathExtension == "app" {
+            matchedApp = url.lastPathComponent
+        }
+        var pathBuf = [CChar](repeating: 0, count: 4096)
+        let len = proc_pidpath(curPid, &pathBuf, UInt32(pathBuf.count))
+        if len > 0 {
+            let p = String(cString: pathBuf)
+            if matchedApp.isEmpty, let r = p.range(of: ".app/") {
+                let appPath = String(p[..<r.lowerBound]) + ".app"
+                matchedApp = URL(fileURLWithPath: appPath).lastPathComponent
+            }
+            if fallbackProc.isEmpty {
+                fallbackProc = URL(fileURLWithPath: p).lastPathComponent
+            }
+        }
+        if !matchedApp.isEmpty && !matchedApp.lowercased().hasPrefix("python") {
+            // 沿进程树向上持续取最外层 .app（跳过 Python.framework/Resources/Python.app），精准命中最外层宿主如 Magpie.app
+            outermostApp = matchedApp
+        } else if !matchedApp.isEmpty && outermostApp.isEmpty {
+            outermostApp = matchedApp
+        }
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, curPid]
+        var kp = kinfo_proc()
+        var kpSize = MemoryLayout<kinfo_proc>.size
+        if sysctl(&mib, 4, &kp, &kpSize, nil, 0) != 0 || kpSize == 0 {
+            break
+        }
+        let nextPid = kp.kp_eproc.e_ppid
+        if nextPid == curPid || nextPid <= 1 { break }
+        curPid = nextPid
+    }
+    if !outermostApp.isEmpty && !outermostApp.lowercased().hasPrefix("python") {
+        return outermostApp
+    }
+    // 若常驻守护进程已通过 start_new_session 脱离会话被 PID 1 收养（父链仅剩 Python.app），回退至启动时记录的宿主提示
+    let hint = sanitizeHostAppEnvHint(envHint)
+    if !hint.isEmpty { return hint }
+    if !outermostApp.isEmpty { return outermostApp }
+    return fallbackProc.isEmpty ? "Host App (e.g. Magpie.app / Terminal)" : fallbackProc
+}
+
+func missingAccessibilityMessage(hostApp: String) -> String {
+    let helperPath = CommandLine.arguments.first ?? "gemini-agent-ax"
+    return "macOS Accessibility permission is required: enable \(hostApp) in System Settings -> Privacy & Security -> Accessibility (if it still fails after enabling, restart \(hostApp) or also allow \(helperPath)). Quick command: open \"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility\""
+}
+
+func elapsedMs() -> Double {
+    return ((CFAbsoluteTimeGetCurrent() - tStart) * 10000.0).rounded() / 10.0
+}
+
+func parseFlagValue(_ flag: String) -> String? {
+    var i = 1
+    while i < cliArgs.count {
+        if cliArgs[i] == flag, i + 1 < cliArgs.count {
+            return cliArgs[i + 1]
+        }
+        i += 1
+    }
+    return nil
+}
+
+func parseMultiFlagValues(_ flag: String) -> [String] {
+    var out: [String] = []
+    var i = 1
+    while i < cliArgs.count {
+        if cliArgs[i] == flag, i + 1 < cliArgs.count {
+            out.append(cliArgs[i + 1])
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    return out
+}
+
+func hasFlag(_ flag: String) -> Bool {
+    return cliArgs.contains(flag)
+}
+
+func parsePolicy() -> RunPolicy {
+    if let raw = parseFlagValue("--policy"), let p = RunPolicy(rawValue: raw) {
+        return p
+    }
+    return .strictBackground
+}
+
+// MARK: - Prepare-Slot Candidate Disambiguation & Read-Only ChatInfo2.store Timestamp Check
+
+func normalizeCoreDataTimestamp(_ raw: Double) -> Double {
+    if raw > 0.0 && raw < 1_200_000_000.0 {
+        return raw + 978_307_200.0
+    }
+    return raw
+}
+
+func readChatInfoCreatedTimesReadOnly(accountAlias: String) -> [String: Double]? {
+    let trimmed = accountAlias.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, !trimmed.contains("/"), !trimmed.contains("..") else { return nil }
+    let fm = FileManager.default
+    let cacheDir = fm.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Caches/com.google.GeminiMacOS/Gemini", isDirectory: true)
+        .appendingPathComponent(trimmed, isDirectory: true)
+    let storeUrl = cacheDir.appendingPathComponent("ChatInfo2.store")
+    guard fm.fileExists(atPath: storeUrl.path) else { return nil }
+
+    let tmpDir = fm.temporaryDirectory.appendingPathComponent("ga-chatinfo-ro-\(UUID().uuidString)", isDirectory: true)
+    do {
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    } catch {
+        return nil
+    }
+    defer { try? fm.removeItem(at: tmpDir) }
+
+    let dstStore = tmpDir.appendingPathComponent("ChatInfo2.store")
+    do {
+        try fm.copyItem(at: storeUrl, to: dstStore)
+    } catch {
+        return nil
+    }
+    for suffix in ["-wal", "-shm"] {
+        let srcSidecar = URL(fileURLWithPath: storeUrl.path + suffix)
+        if fm.fileExists(atPath: srcSidecar.path) {
+            let dstSidecar = URL(fileURLWithPath: dstStore.path + suffix)
+            try? fm.copyItem(at: srcSidecar, to: dstSidecar)
+        }
+    }
+
+    var db: OpaquePointer? = nil
+    guard sqlite3_open_v2(dstStore.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let handle = db else {
+        if db != nil { sqlite3_close(db) }
+        return nil
+    }
+    defer { sqlite3_close(handle) }
+
+    let sql = """
+    SELECT c.ZROBINCONVERSATIONID, MIN(m.ZCREATEDTIME), c.ZLASTUPDATEDTIME
+    FROM ZCHATINFOSTOREDMODEL c
+    LEFT JOIN ZCHATMESSAGESTOREDMODEL m ON c.ZCHATUUID = m.ZCHATUUID
+    WHERE c.ZROBINCONVERSATIONID IS NOT NULL AND c.ZROBINCONVERSATIONID != ''
+    GROUP BY c.ZROBINCONVERSATIONID
+    """
+    var stmt: OpaquePointer? = nil
+    guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let q = stmt else {
+        return nil
+    }
+    defer { sqlite3_finalize(q) }
+
+    var out: [String: Double] = [:]
+    while sqlite3_step(q) == SQLITE_ROW {
+        guard let cStr = sqlite3_column_text(q, 0) else { continue }
+        let cid = String(cString: cStr)
+        if cid.isEmpty { continue }
+        var ts: Double = 0.0
+        if sqlite3_column_type(q, 1) != SQLITE_NULL {
+            ts = sqlite3_column_double(q, 1)
+        }
+        if ts <= 0.0 && sqlite3_column_type(q, 2) != SQLITE_NULL {
+            ts = sqlite3_column_double(q, 2)
+        }
+        if ts > 0.0 {
+            out[cid] = normalizeCoreDataTimestamp(ts)
+        }
+    }
+    return out
+}
+
+func resolvePrepareSlotCandidate(
+    added: [(id: String, selected: Bool)],
+    createdTimes: [String: Double]?,
+    startedAtEpoch: Double,
+    graceSec: Double = 30.0
+) -> (newConvId: String, candidateIds: [String], ambiguous: Bool) {
+    if added.isEmpty {
+        return ("", [], false)
+    }
+    let cutoff = startedAtEpoch - graceSec
+    let pool: [(id: String, selected: Bool)]
+    if let times = createdTimes {
+        pool = added.filter { item in
+            if let created = times[item.id] {
+                return created >= cutoff
+            }
+            // 尚未刷入 ChatInfo2.store 的全新会话保留为候选
+            return true
+        }
+    } else {
+        pool = added
+    }
+    if pool.isEmpty {
+        // 全部新增可见项均被证实为早于建槽开始的历史会话（视口漂移），绝不写入 candidate_conv_ids
+        return ("", [], false)
+    }
+    if pool.count == 1 {
+        let only = pool[0]
+        return (only.selected ? only.id : "", [only.id], false)
+    }
+    let selectedInPool = pool.filter { $0.selected }
+    if selectedInPool.count == 1 {
+        let chosen = selectedInPool[0]
+        return (chosen.id, [chosen.id], false)
+    }
+    return ("", pool.map { $0.id }, true)
+}
+
+/// 纯函数：分类 stop 未确认时的精确诊断码，明确区分“侧边栏持续 inProgress 但正文始终无 stop_button（常见于流断连/UI 假转圈）”与普通超时或 AX 不确定。
+func classifyStopFailureMessage(sawUncertain: Bool, sawStopButton: Bool, lastBadge: ConversationBadge) -> String {
+    if sawUncertain {
+        return "stop_uncertain_state"
+    }
+    if !sawStopButton && lastBadge == .inProgress {
+        return "stop_button_absent_while_in_progress"
+    }
+    return "stop_timeout"
+}
+
+@main
+struct GeminiAgentAXEntry {
+    static func main() {
+        // 统一单一顶层出口：保证所有子命令作用域内的 `defer { restoreSidebarScroll(...) }` 100% 正常执行后再退出！
+        let res = dispatchCommand()
+        emitAndExit(res)
+    }
+}
+
+func dispatchCommand() -> JSONResult {
+    guard let cmd = cliArgs.first else {
+        return JSONResult(
+            ok: false,
+            code: HelperExitCode.invalidArgs.rawValue,
+            error: "Usage: onechat-gemini-ax <self-test|check|resolve-mount|dismiss-modal|dismiss-backup-prompt|conv-status|send|stop|prepare-slot|rename-slot> [options]"
+        )
+    }
+
+    // MARK: - Zero-UI Pure Self-Test Command (for CI & unit tests)
+
+    if cmd == "self-test" {
+        var failures: [String] = []
+
+        // 1. Protobuf field 4 解析
+        let pbSample = Data([0x22, 0x05, 0x75, 0x73, 0x65, 0x72, 0x32]) // field 4 = "user2"
+        if parseActiveUserAliasFromAccountConfigData(pbSample) != "user2" {
+            failures.append("protobuf_field4_parse")
+        }
+        let pbBad = Data([0x22, 0x05, 0xFF, 0xFF]) // truncated
+        if parseActiveUserAliasFromAccountConfigData(pbBad) != nil {
+            failures.append("protobuf_truncated_must_fail")
+        }
+
+        // 2. 五态徽标精确段分类 + 对抗标题防误分类
+        if classifySidebarBadge("测试会话，将在恢复联网后发送") != .pendingSend { failures.append("badge_pending_zh") }
+        if classifySidebarBadge("Task, will send when back online") != .pendingSend { failures.append("badge_pending_en") }
+        if classifySidebarBadge("任务失败") != .failed { failures.append("badge_failed_zh") }
+        if classifySidebarBadge("My task, Failed") != .failed { failures.append("badge_failed_en") }
+        if classifySidebarBadge("Needs attention") != .needsAttention { failures.append("badge_attention_en") }
+        if classifySidebarBadge("进行中") != .inProgress { failures.append("badge_inprogress_zh") }
+        if classifySidebarBadge("普通标题") != .none { failures.append("badge_none") }
+        // 对抗普通会话标题：绝不能因为标题包含 failed / pending send / running / prefix 短语而误判徽标！
+        if classifySidebarBadge("Fix failed login") != .none { failures.append("badge_title_failed_false_positive") }
+        if classifySidebarBadge("Design pending send flow") != .none { failures.append("badge_title_pending_false_positive") }
+        if classifySidebarBadge("Explain running processes") != .none { failures.append("badge_title_running_false_positive") }
+        if classifySidebarBadge("排查失败原因与正在运行的脚本") != .none { failures.append("badge_title_zh_false_positive") }
+        if classifySidebarBadge("将在恢复联网后发送功能设计") != .none { failures.append("badge_prefix_pending_zh_fp") }
+        if classifySidebarBadge("Could not complete the API design") != .none { failures.append("badge_prefix_failed_en_fp") }
+        if classifySidebarBadge("Design, will send when back online architecture") != .none { failures.append("badge_prefix_pending_en_fp") }
+        if classifySidebarBadge("Failed, In progress") != .unknown { failures.append("badge_conflict_must_be_unknown") }
+
+        // 7. 现场目录 dev:ino 校验与账号契约纯函数测试
+        var tmpSt = stat()
+        if lstat("/tmp", &tmpSt) == 0 {
+            if verifyProjectDevInoStrict(projectDir: "/tmp", expectedDevIno: "\(tmpSt.st_dev):\(tmpSt.st_ino)") {
+                failures.append("dev_ino_must_reject_symlink")
+            }
+        }
+        var realSt = stat()
+        if lstat("/private/tmp", &realSt) == 0 {
+            let goodKey = "\(realSt.st_dev):\(realSt.st_ino)"
+            if !verifyProjectDevInoStrict(projectDir: "/private/tmp", expectedDevIno: goodKey) {
+                failures.append("dev_ino_accept_valid_dir")
+            }
+            if verifyProjectDevInoStrict(projectDir: "/private/tmp", expectedDevIno: "0:0") {
+                failures.append("dev_ino_reject_mismatch")
+            }
+        }
+        if !matchesExpectedAccount("user2", actualAccount: "user2") ||
+           matchesExpectedAccount("user2", actualAccount: "user1") ||
+           matchesExpectedAccount("user2", actualAccount: nil) {
+            failures.append("expected_account_guard")
+        }
+        if isAllowOnceButtonStrict(id: "", title: "allow, always", desc: "") {
+            failures.append("reject_allow_comma_always")
+        }
+
+        // 3. 停止确认徽标白名单（严格拒绝 pendingSend / unknown / inProgress / needsAttention）
+        if isStableStoppedBadge(.pendingSend) || isStableStoppedBadge(.unknown) || isStableStoppedBadge(.inProgress) || isStableStoppedBadge(.needsAttention) {
+            failures.append("stop_badge_must_reject_non_stable")
+        }
+        if !isStableStoppedBadge(.none) || !isStableStoppedBadge(.unread) || !isStableStoppedBadge(.failed) {
+            failures.append("stop_badge_accept_stable")
+        }
+
+        // 4. 工具确认严格排斥「始终允许 / 允许整个会话 / Allow all」，且要求一次性明示或同卡存在始终允许对照选项
+        if isAllowOnceButtonStrict(id: "", title: "始终允许", desc: "") { failures.append("reject_always_zh") }
+        if isAllowOnceButtonStrict(id: "", title: "Always Allow", desc: "") { failures.append("reject_always_en") }
+        if isAllowOnceButtonStrict(id: "", title: "Allow for this session", desc: "") { failures.append("reject_session_en") }
+        if isAllowOnceButtonStrict(id: "", title: "Allow", desc: "Allow all tools") { failures.append("reject_allow_all_desc") }
+        if !isAllowOnceButtonStrict(id: "tab_stop_允许一次", title: "允许一次", desc: "") { failures.append("accept_explicit_allow_once_zh") }
+        if !isAllowOnceButtonStrict(id: "", title: "Allow once", desc: "") { failures.append("accept_allow_once_en") }
+        // 卡片上下文防误点测试：孤立裸 "Allow" / "允许" 无对照始终允许按钮时必须拒绝！
+        if pickAllowOnceButtonIndexForTest([(id: "", title: "Allow", desc: ""), (id: "", title: "Deny", desc: "")]) != nil {
+            failures.append("reject_ambiguous_bare_allow_without_sibling")
+        }
+        if pickAllowOnceButtonIndexForTest([(id: "tab_stop_允许", title: "允许", desc: ""), (id: "", title: "拒绝", desc: "")]) != nil {
+            failures.append("reject_ambiguous_bare_zh_without_sibling")
+        }
+        if pickAllowOnceButtonIndexForTest([
+            (id: "tab_stop_允许", title: "允许", desc: ""),
+            (id: "", title: "始终允许", desc: ""),
+            (id: "", title: "拒绝", desc: ""),
+        ]) != 0 {
+            failures.append("accept_bare_zh_with_permanent_sibling")
+        }
+        // 严格拒绝否定型文案（如 Don't allow all / Deny all / Never allow / 不允许全部）充当永久允许对照按钮！
+        if pickAllowOnceButtonIndexForTest([
+            (id: "", title: "Allow", desc: ""),
+            (id: "", title: "Don't allow all", desc: ""),
+        ]) != nil {
+            failures.append("reject_dont_allow_all_as_permanent_sibling")
+        }
+        if pickAllowOnceButtonIndexForTest([
+            (id: "", title: "Allow", desc: ""),
+            (id: "", title: "Never allow", desc: ""),
+        ]) != nil {
+            failures.append("reject_never_allow_as_permanent_sibling")
+        }
+        if pickAllowOnceButtonIndexForTest([
+            (id: "", title: "允许", desc: ""),
+            (id: "", title: "不允许全部", desc: ""),
+        ]) != nil {
+            failures.append("reject_zh_neg_all_as_permanent_sibling")
+        }
+        if pickAllowOnceButtonIndexForTest([
+            (id: "", title: "Allow", desc: ""),
+            (id: "", title: "Always Allow", desc: ""),
+            (id: "", title: "Deny", desc: ""),
+        ]) != 0 {
+            failures.append("accept_bare_en_with_always_allow_sibling")
+        }
+        // 验证 tab_stop_* 合法永久允许 ID 不被 "stop" 误伤，且待点击按钮自身的否定文案必须被拦截
+        if pickAllowOnceButtonIndexForTest([
+            (id: "tab_stop_allow", title: "Allow", desc: ""),
+            (id: "tab_stop_always_allow", title: "Always Allow", desc: ""),
+        ]) != 0 {
+            failures.append("accept_tab_stop_always_allow_id")
+        }
+        if pickAllowOnceButtonIndexForTest([
+            (id: "tab_stop_允许", title: "允许", desc: ""),
+            (id: "tab_stop_始终允许", title: "始终允许", desc: ""),
+        ]) != 0 {
+            failures.append("accept_tab_stop_zh_always_id")
+        }
+        if isExplicitAllowOnceButton(id: "tab_stop_allow_once", title: "Never allow", desc: "") {
+            failures.append("reject_button_self_never_allow")
+        }
+        if isExplicitAllowOnceButton(id: "", title: "Allow once", desc: "Don't allow") {
+            failures.append("reject_button_self_dont_allow_desc")
+        }
+        if isBareAllowCandidateButton(id: "tab_stop_允许", title: "不允许", desc: "") {
+            failures.append("reject_button_self_zh_neg")
+        }
+
+        // 5. 写回核对必须精确一致，且草稿回滚零容忍空白差异
+        if promptReadbackMatches(expected: "hello world", actual: "hello") { failures.append("readback_exact_mismatch") }
+        if !promptReadbackMatches(expected: "hello world", actual: "  hello world \n") { failures.append("readback_exact_match") }
+        if draftExactMatchesForRollback(expected: "hello world", actual: "hello world\n") { failures.append("rollback_reject_trailing_newline") }
+        if !draftExactMatchesForRollback(expected: "hello world", actual: "hello world") { failures.append("rollback_accept_identical") }
+
+        // 6. 路径边界保护与同名 basename 歧义检测
+        if isAllowedMountRoot("/") || isAllowedMountRoot("/Users") || isAllowedMountRoot("/tmp") {
+            failures.append("forbidden_mount_roots")
+        }
+        if isPath("/Users/a/proj2", under: "/Users/a/proj") {
+            failures.append("path_prefix_boundary")
+        }
+        if !hasDuplicateFolderBasename(targetCanonical: "/Users/a/client1/app", connectedFolders: ["/Users/a/client1/app", "/Users/a/client2/app"]) {
+            failures.append("dup_basename_detect")
+        }
+        if hasDuplicateFolderBasename(targetCanonical: "/Users/a/client1/app", connectedFolders: ["/Users/a/client1/app", "/Users/a/client2/web"]) {
+            failures.append("dup_basename_false_positive")
+        }
+
+        // 7. 槽位标题清洗与侧边栏标题精确匹配（防止 `[GA] app #2` 误匹配 `[GA] app`）
+        if sanitizeSlotTitle("  [GA]   demo\n\tapp  ") != "[GA] demo app" {
+            failures.append("sanitize_slot_title_whitespace")
+        }
+        if sanitizeSlotTitle(String(repeating: "a", count: 80)).count != 64 {
+            failures.append("sanitize_slot_title_truncate")
+        }
+        if !sidebarDescMatchesTitle("[GA] demo", expectedTitle: "[GA] demo") {
+            failures.append("sidebar_title_exact")
+        }
+        if !sidebarDescMatchesTitle("[GA] demo, 未读", expectedTitle: "[GA] demo") {
+            failures.append("sidebar_title_comma_badge")
+        }
+        if !sidebarDescMatchesTitle("[GA] demo · 进行中", expectedTitle: "[GA] demo") {
+            failures.append("sidebar_title_dot_badge")
+        }
+        if sidebarDescMatchesTitle("[GA] demo #2", expectedTitle: "[GA] demo") {
+            failures.append("sidebar_title_reject_numbered_suffix")
+        }
+        if sidebarDescMatchesTitle("[GA] demo extra", expectedTitle: "[GA] demo") {
+            failures.append("sidebar_title_reject_space_suffix")
+        }
+        if detectResponsibleHostApp().isEmpty {
+            failures.append("host_app_detect_empty")
+        }
+        if sanitizeHostAppEnvHint("/Applications/Magpie.app") != "Magpie.app" {
+            failures.append("host_app_env_hint_parse")
+        }
+        if !sanitizeHostAppEnvHint("Python.app").isEmpty {
+            failures.append("host_app_env_hint_skip_python")
+        }
+
+        // 8. prepare-slot 视口漂移候选消歧与历史会话时间过滤
+        if abs(normalizeCoreDataTimestamp(1000.0) - 978_308_200.0) > 0.01 {
+            failures.append("coredata_ts_normalize")
+        }
+        if abs(normalizeCoreDataTimestamp(1_750_000_000.0) - 1_750_000_000.0) > 0.01 {
+            failures.append("unix_ts_passthrough")
+        }
+        let t0 = 1_750_000_100.0
+        let resHistFiltered = resolvePrepareSlotCandidate(
+            added: [("hist_1", false), ("new_1", true), ("hist_2", false)],
+            createdTimes: ["hist_1": t0 - 3600.0, "hist_2": t0 - 120.0, "new_1": t0 + 1.0],
+            startedAtEpoch: t0
+        )
+        if resHistFiltered.newConvId != "new_1" || resHistFiltered.ambiguous || resHistFiltered.candidateIds != ["new_1"] {
+            failures.append("prepare_candidate_filter_historical")
+        }
+        let resSelectedDisambig = resolvePrepareSlotCandidate(
+            added: [("drift_a", false), ("new_sel", true), ("drift_b", false)],
+            createdTimes: nil,
+            startedAtEpoch: t0
+        )
+        if resSelectedDisambig.newConvId != "new_sel" || resSelectedDisambig.ambiguous {
+            failures.append("prepare_candidate_unique_selected")
+        }
+        let resAllHist = resolvePrepareSlotCandidate(
+            added: [("hist_a", false), ("hist_b", false)],
+            createdTimes: ["hist_a": t0 - 500.0, "hist_b": t0 - 200.0],
+            startedAtEpoch: t0
+        )
+        if !resAllHist.newConvId.isEmpty || !resAllHist.candidateIds.isEmpty || resAllHist.ambiguous {
+            failures.append("prepare_candidate_drop_all_historical")
+        }
+        let resTrueAmbig = resolvePrepareSlotCandidate(
+            added: [("fresh_a", false), ("fresh_b", false), ("hist_c", false)],
+            createdTimes: ["hist_c": t0 - 600.0],
+            startedAtEpoch: t0
+        )
+        if !resTrueAmbig.newConvId.isEmpty || !resTrueAmbig.ambiguous || resTrueAmbig.candidateIds != ["fresh_a", "fresh_b"] {
+            failures.append("prepare_candidate_true_ambiguous_excludes_hist")
+        }
+
+        // 9. stop_button 严格匹配与无停止按钮转圈诊断分类
+        if !isStopButtonMatch(identifier: "stop_button") {
+            failures.append("stop_btn_match_id")
+        }
+        if !isStopButtonMatch(identifier: "", description: "停止生成", title: "") {
+            failures.append("stop_btn_match_zh_desc")
+        }
+        if !isStopButtonMatch(identifier: "", description: "", title: "Stop generating") {
+            failures.append("stop_btn_match_en_title")
+        }
+        if isStopButtonMatch(identifier: "send_button", description: "停止生成", title: "") {
+            failures.append("stop_btn_reject_other_id")
+        }
+        if isStopButtonMatch(identifier: "", description: "Stop", title: "") {
+            failures.append("stop_btn_reject_bare_stop")
+        }
+        if classifyStopFailureMessage(sawUncertain: false, sawStopButton: false, lastBadge: .inProgress) != "stop_button_absent_while_in_progress" {
+            failures.append("stop_diag_absent_in_progress")
+        }
+        if classifyStopFailureMessage(sawUncertain: false, sawStopButton: true, lastBadge: .inProgress) != "stop_timeout" {
+            failures.append("stop_diag_timeout_when_btn_seen")
+        }
+        if classifyStopFailureMessage(sawUncertain: true, sawStopButton: false, lastBadge: .inProgress) != "stop_uncertain_state" {
+            failures.append("stop_diag_uncertain_priority")
+        }
+
+        // 10. Rename this chat 模态弹窗识别与按钮安全判定
+        if !isRenameModalText("Rename this chat") || !isRenameModalText("重命名此对话") {
+            failures.append("rename_modal_text_match")
+        }
+        if isRenameModalText("Delete this chat") {
+            failures.append("rename_modal_text_reject_delete")
+        }
+        if !isModalCancelButton(id: "tab_stop_Cancel", title: "Cancel", desc: "") ||
+           !isModalCancelButton(id: "", title: "取消", desc: "") {
+            failures.append("modal_cancel_btn_match")
+        }
+        if isModalCancelButton(id: "tab_stop_Confirm", title: "Confirm", desc: "") {
+            failures.append("modal_cancel_btn_reject_confirm")
+        }
+        if !isModalConfirmButton(id: "tab_stop_Confirm", title: "Confirm", desc: "") ||
+           !isModalConfirmButton(id: "", title: "确认", desc: "") {
+            failures.append("modal_confirm_btn_match")
+        }
+        if isModalConfirmButton(id: "", title: "Delete", desc: "") ||
+           isModalConfirmButton(id: "tab_stop_Cancel", title: "Cancel", desc: "") {
+            failures.append("modal_confirm_btn_reject_delete_or_cancel")
+        }
+
+        // 11. Rename 弹窗状态分类、迟开/半水合保护、菜单重试与精准清理（严禁放宽 textField+confirmBtn 门禁或误关无关弹窗）
+        let completeRenameSnap = RenameModalSnapshot(kind: "rename_chat", hasTextField: true, hasConfirmBtn: true, hasCancelBtn: true)
+        let openingNoTfSnap = RenameModalSnapshot(kind: "rename_chat", hasTextField: false, hasConfirmBtn: true, hasCancelBtn: true)
+        let openingNoConfirmSnap = RenameModalSnapshot(kind: "rename_chat", hasTextField: true, hasConfirmBtn: false, hasCancelBtn: true)
+        let otherSheetSnap = RenameModalSnapshot(kind: "modal_sheet", hasTextField: true, hasConfirmBtn: true, hasCancelBtn: true)
+
+        if classifyRenameModalSnapshots([completeRenameSnap]) != .complete {
+            failures.append("rename_wait_complete_match")
+        }
+        if classifyRenameModalSnapshots([openingNoTfSnap]) != .openingRename ||
+           classifyRenameModalSnapshots([openingNoConfirmSnap]) != .openingRename {
+            failures.append("rename_wait_opening_must_not_be_complete")
+        }
+        if classifyRenameModalSnapshots([otherSheetSnap]) != .absent ||
+           classifyRenameModalSnapshots([]) != .absent {
+            failures.append("rename_wait_other_or_empty_is_absent")
+        }
+        if selectRenameModalCleanupIndex([completeRenameSnap]) != nil {
+            failures.append("rename_cleanup_must_not_cancel_complete_modal")
+        }
+        if selectRenameModalCleanupIndex([otherSheetSnap]) != nil {
+            failures.append("rename_cleanup_must_not_cancel_other_sheet")
+        }
+        if selectRenameModalCleanupIndex([otherSheetSnap, openingNoTfSnap]) != 1 {
+            failures.append("rename_cleanup_targets_only_confirmed_rename_chat")
+        }
+        if !shouldRetryRenameMenuOpen(attempt: 0, maxAttempts: 2, outcome: .absent) {
+            failures.append("rename_menu_retry_on_first_absent")
+        }
+        if shouldRetryRenameMenuOpen(attempt: 1, maxAttempts: 2, outcome: .absent) {
+            failures.append("rename_menu_retry_bounded")
+        }
+        if shouldRetryRenameMenuOpen(attempt: 0, maxAttempts: 2, outcome: .openingRename) ||
+           shouldRetryRenameMenuOpen(attempt: 0, maxAttempts: 2, outcome: .complete) {
+            failures.append("rename_menu_no_retry_when_modal_present")
+        }
+
+        // 12. UISelectors 常量表版本号与全量中英文案/控件标识一致性自检
+        if GeminiUISelectors.version.isEmpty || GeminiUISelectors.targetAppVersion.isEmpty {
+            failures.append("ui_selectors_version_nonempty")
+        }
+        if !isComposerTextAreaMatch(description: "分配任务给 Gemini", help: "") ||
+           !isComposerTextAreaMatch(description: "What's next?", help: "") ||
+           !isComposerTextAreaMatch(description: "", help: "Gemini input") ||
+           isComposerTextAreaMatch(description: "普通文本框", help: "Other") {
+            failures.append("ui_selectors_composer_match")
+        }
+        if !isFolderButtonDescription("文件夹") || !isFolderButtonDescription("Folders") || !isFolderButtonDescription("Folder") ||
+           isFolderButtonDescription("Files") {
+            failures.append("ui_selectors_folder_button_match")
+        }
+        if !isRemoveFolderButtonMatch(description: "", help: "移除此选择") ||
+           !isRemoveFolderButtonMatch(description: "", help: "Remove this selection") ||
+           !isRemoveFolderButtonMatch(description: "移除", help: "移除当前选择") ||
+           isRemoveFolderButtonMatch(description: "移除", help: "删除文件") {
+            failures.append("ui_selectors_remove_folder_match")
+        }
+        if extractToolConfirmationName("要运行“run_command”吗？") != "run_command" ||
+           extractToolConfirmationName("Do you want to run \"read_file\"?") != "read_file" ||
+           extractToolConfirmationName("普通提示文本") != nil {
+            failures.append("ui_selectors_tool_confirm_extract")
+        }
+        if GeminiUISelectors.taskModeAssignButtonId != "chat-input-mode-assign" ||
+           !GeminiUISelectors.newChatMenuTitles.contains("发起新对话") ||
+           !GeminiUISelectors.newChatMenuTitles.contains("New Chat") {
+            failures.append("ui_selectors_new_task_constants")
+        }
+
+        // 13. 可选只读界面模型名提取（有值时正确提取，无关控件或升级按钮返回 nil）
+        if extractModelNameFromControl(role: "AXButton", identifier: "model_picker", title: "2.5 Pro", desc: "", value: "", help: "")?.name != "2.5 Pro" {
+            failures.append("model_extract_by_id")
+        }
+        if extractModelNameFromControl(role: "AXPopUpButton", identifier: "", title: "Gemini 2.5 Flash", desc: "模型选择", value: "", help: "")?.name != "Gemini 2.5 Flash" {
+            failures.append("model_extract_by_hint")
+        }
+        if extractModelNameFromControl(role: "AXButton", identifier: "", title: "Thinking", desc: "", value: "", help: "")?.name != "Thinking" {
+            failures.append("model_extract_by_label")
+        }
+        if extractModelNameFromControl(role: "AXButton", identifier: "", title: "Upgrade to Pro", desc: "", value: "", help: "") != nil ||
+           extractModelNameFromControl(role: "AXButton", identifier: "model_picker", title: "Select model", desc: "", value: "", help: "") != nil ||
+           extractModelNameFromControl(role: "AXStaticText", identifier: "model_picker", title: "2.5 Pro", desc: "", value: "", help: "") != nil ||
+           extractModelNameFromControl(role: "AXButton", identifier: "send_button", title: "Pro", desc: "", value: "", help: "") != nil {
+            failures.append("model_extract_reject_non_model")
+        }
+
+        // 14. 长会话 stop_button 探测收敛（跳过历史旧 AXRow 及消息行虚拟化瞬态错，composer 与全局 AXError 仍严格 fail-closed）
+        final class MockAXNode {
+            let tag: String
+            let roleResult: AXReadResult<String>
+            let buttonId: String
+            let buttonErr: AXError?
+            let childrenResult: StopButtonChildrenReadResult<MockAXNode>
+            init(
+                tag: String,
+                role: String = "AXGroup",
+                roleErr: AXError? = nil,
+                buttonId: String = "",
+                buttonErr: AXError? = nil,
+                children: [MockAXNode] = [],
+                childrenErr: AXError? = nil
+            ) {
+                self.tag = tag
+                self.roleResult = roleErr.map { .failure($0) } ?? .value(role)
+                self.buttonId = buttonId
+                self.buttonErr = buttonErr
+                self.childrenResult = childrenErr.map { .uncertain($0) } ?? .children(children)
+            }
+        }
+        func runMockStopProbe(_ root: MockAXNode) -> StopButtonTreeSearchResult<MockAXNode> {
+            return probeStopButtonInTree(
+                root,
+                maxDepth: 18,
+                tailMessageRows: kStopButtonTailMessageRows,
+                readRole: { $0.roleResult },
+                matchButton: { node, inRow in
+                    if let err = node.buttonErr {
+                        if inRow && isTransientMessageRowAXError(err) {
+                            return .matched(false)
+                        }
+                        return .uncertain(err)
+                    }
+                    return .matched(isStopButtonMatch(identifier: node.buttonId))
+                },
+                readChildren: { $0.childrenResult }
+            )
+        }
+
+        if !isTransientMessageRowAXError(.failure) ||
+           !isTransientMessageRowAXError(.invalidUIElement) ||
+           isTransientMessageRowAXError(.cannotComplete) ||
+           isTransientMessageRowAXError(.apiDisabled) ||
+           isTransientMessageRowAXError(.illegalArgument) {
+            failures.append("stop_probe_transient_err_classification")
+        }
+        if selectMessageRowsToProbe([0, 1, 2, 3, 4], tailCount: 2) != [3, 4] ||
+           selectMessageRowsToProbe([10], tailCount: 2) != [10] {
+            failures.append("stop_probe_select_tail_rows")
+        }
+
+        // 场景 A：复现 25 行长会话，第 9 行报 -25200，第 17 行报 -25202，第 24 行表格滚动区报 -25202，composer 正常空闲 -> 必须 .notFound
+        var longRows: [MockAXNode] = []
+        for idx in 0..<25 {
+            if idx == 9 {
+                longRows.append(MockAXNode(tag: "row9", role: "AXRow", children: [
+                    MockAXNode(tag: "row9_scroll", role: "AXScrollArea", children: [
+                        MockAXNode(tag: "row9_bad", role: "AXGroup", childrenErr: .failure)
+                    ])
+                ]))
+            } else if idx == 17 {
+                longRows.append(MockAXNode(tag: "row17", role: "AXRow", children: [
+                    MockAXNode(tag: "row17_scroll", role: "AXScrollArea", children: [
+                        MockAXNode(tag: "row17_bad", role: "AXGroup", childrenErr: .invalidUIElement)
+                    ])
+                ]))
+            } else if idx == 24 {
+                longRows.append(MockAXNode(tag: "row24", role: "AXRow", children: [
+                    MockAXNode(tag: "row24_table_scroll", role: "AXScrollArea", children: [
+                        MockAXNode(tag: "row24_table_bad", role: "AXGroup", childrenErr: .invalidUIElement)
+                    ])
+                ]))
+            } else {
+                longRows.append(MockAXNode(tag: "row\(idx)", role: "AXRow"))
+            }
+        }
+        let idleLongContent = MockAXNode(tag: "content", children: [
+            MockAXNode(tag: "composer_scroll", role: "AXScrollArea", children: [MockAXNode(tag: "ta", role: "AXTextArea")]),
+            MockAXNode(tag: "mic", role: "AXButton", buttonId: "mic_button"),
+            MockAXNode(tag: "msg_scroll", role: "AXScrollArea", children: [
+                MockAXNode(tag: "msg_group", role: "AXGroup", children: longRows),
+                MockAXNode(tag: "msg_sb", role: "AXScrollBar")
+            ])
+        ])
+        if case .notFound = runMockStopProbe(idleLongContent) {
+            // ok
+        } else {
+            failures.append("stop_probe_long_history_transient_errors_must_be_not_found")
+        }
+
+        // 场景 B：composer 存在 stop_button -> 立即命中 .found
+        let activeComposerContent = MockAXNode(tag: "content", children: [
+            MockAXNode(tag: "stop", role: "AXButton", buttonId: "stop_button"),
+            MockAXNode(tag: "msg_scroll", role: "AXScrollArea", children: [
+                MockAXNode(tag: "msg_group", role: "AXGroup", children: longRows)
+            ])
+        ])
+        if case .found(let hit) = runMockStopProbe(activeComposerContent), hit.tag == "stop" {
+            // ok
+        } else {
+            failures.append("stop_probe_composer_hit_must_be_found")
+        }
+
+        // 场景 C：末尾最新 AXRow 中存在 stop_button -> 依然命中 .found
+        var tailStopRows = longRows
+        tailStopRows[24] = MockAXNode(tag: "row24_stop", role: "AXRow", children: [
+            MockAXNode(tag: "inline_stop", role: "AXButton", buttonId: "stop_button")
+        ])
+        let activeTailRowContent = MockAXNode(tag: "content", children: [
+            MockAXNode(tag: "mic", role: "AXButton", buttonId: "mic_button"),
+            MockAXNode(tag: "msg_scroll", role: "AXScrollArea", children: [
+                MockAXNode(tag: "msg_group", role: "AXGroup", children: tailStopRows)
+            ])
+        ])
+        if case .found(let hit) = runMockStopProbe(activeTailRowContent), hit.tag == "inline_stop" {
+            // ok
+        } else {
+            failures.append("stop_probe_tail_row_hit_must_be_found")
+        }
+
+        // 场景 D：composer 区域按钮遇 -25200 或子节点遇 -25202 -> 必须保持严格 .uncertain（绝不放水）
+        let brokenComposerContent = MockAXNode(tag: "content", children: [
+            MockAXNode(tag: "broken_btn", role: "AXButton", buttonErr: .failure),
+            MockAXNode(tag: "msg_scroll", role: "AXScrollArea", children: [
+                MockAXNode(tag: "msg_group", role: "AXGroup", children: longRows)
+            ])
+        ])
+        if case .uncertain(let err) = runMockStopProbe(brokenComposerContent), err == .failure {
+            // ok
+        } else {
+            failures.append("stop_probe_composer_failure_must_be_uncertain")
+        }
+
+        let brokenComposerGroup = MockAXNode(tag: "content", children: [
+            MockAXNode(tag: "composer_group", role: "AXGroup", children: [
+                MockAXNode(tag: "stale_ctrl", roleErr: .invalidUIElement)
+            ])
+        ])
+        if case .uncertain(let err) = runMockStopProbe(brokenComposerGroup), err == .invalidUIElement {
+            // ok
+        } else {
+            failures.append("stop_probe_non_row_role_err_must_be_uncertain")
+        }
+
+        // 场景 E：末尾 AXRow 遇全局性错误 cannotComplete (-25204) -> 必须保持严格 .uncertain
+        var fatalTailRows = longRows
+        fatalTailRows[24] = MockAXNode(tag: "row24_fatal", role: "AXRow", childrenErr: .cannotComplete)
+        let fatalTailContent = MockAXNode(tag: "content", children: [
+            MockAXNode(tag: "mic", role: "AXButton", buttonId: "mic_button"),
+            MockAXNode(tag: "msg_scroll", role: "AXScrollArea", children: [
+                MockAXNode(tag: "msg_group", role: "AXGroup", children: fatalTailRows)
+            ])
+        ])
+        if case .uncertain(let err) = runMockStopProbe(fatalTailContent), err == .cannotComplete {
+            // ok
+        } else {
+            failures.append("stop_probe_tail_row_cannot_complete_must_be_uncertain")
+        }
+
+        let passed = failures.isEmpty
+        return JSONResult(
+            ok: passed,
+            code: passed ? 0 : 1,
+            message: passed ? "all native self-tests passed" : "self-tests failed: \(failures.joined(separator: ","))",
+            error: passed ? nil : failures.joined(separator: ","),
+            elapsed_ms: elapsedMs()
+        )
+    }
+
+    let policy = parsePolicy()
+
+    // 原生层硬边界：
+    // 1) 除显式维护命令 prepare-slot 与 rename-slot 外，一律禁止 --policy explicit-setup；
+    // 2) prepare-slot 与 rename-slot 属于显式维护命令，在 strict-background 策略下一律前置硬拒（早于 TCC 探针）。
+    if cmd != "prepare-slot" && cmd != "rename-slot" && policy == .explicitSetup {
+        return JSONResult(
+            ok: false,
+            code: HelperExitCode.strictBackgroundBlocked.rawValue,
+            policy: policy.rawValue,
+            error: "Subcommand \(cmd) does not allow explicit-setup policy (only prepare-slot and rename-slot are permitted)",
+            submission_state: cmd == "send" ? SubmissionOutcomeState.preSendFailed.rawValue : nil,
+            elapsed_ms: elapsedMs()
+        )
+    }
+    if (cmd == "prepare-slot" || cmd == "rename-slot") && policy != .explicitSetup {
+        return JSONResult(
+            ok: false,
+            code: HelperExitCode.strictBackgroundBlocked.rawValue,
+            policy: policy.rawValue,
+            error: "\(cmd) opens sidebar/folder menus and is blocked under strict-background policy; pass --policy explicit-setup explicitly",
+            elapsed_ms: elapsedMs()
+        )
+    }
+
+    // MARK: - Read-Only Mount Resolution (No AX permission needed)
+
+    if cmd == "resolve-mount" {
+        guard let targetDir = parseFlagValue("--dir"), !targetDir.isEmpty else {
+            return JSONResult(ok: false, code: HelperExitCode.invalidArgs.rawValue, error: "resolve-mount requires --dir")
+        }
+        let absDir = canonicalPath(targetDir)
+        let acct = resolveAccountAndConnectedFolders()
+        if acct.state == .ambiguousOrMissing {
+            return JSONResult(
+                ok: false,
+                code: HelperExitCode.accountAmbiguous.rawValue,
+                error: acct.error ?? "Unable to uniquely identify active Gemini.app account",
+                account_state: acct.state.rawValue,
+                active_user_alias: acct.alias,
+                connected_folders: [],
+                target_dir: absDir,
+                elapsed_ms: elapsedMs()
+            )
+        }
+        if let best = findBestConnectedRoot(targetCanonical: absDir, roots: acct.connectedFolders) {
+            let mode = (best == absDir) ? "exact" : "parent"
+            return JSONResult(
+                ok: true,
+                code: 0,
+                message: mode == "exact" ? "Target directory is directly authorized" : "Matched authorized parent folder: \(best)",
+                account_state: acct.state.rawValue,
+                active_user_alias: acct.alias,
+                connected_folders: acct.connectedFolders,
+                folder_mode: mode,
+                mount_dir: best,
+                target_dir: absDir,
+                elapsed_ms: elapsedMs()
+            )
+        }
+        return JSONResult(
+            ok: false,
+            code: HelperExitCode.unmountedOrNoSlot.rawValue,
+            error: "Directory not authorized. Connect this folder or its parent in Gemini Desktop.",
+            account_state: acct.state.rawValue,
+            active_user_alias: acct.alias,
+            connected_folders: acct.connectedFolders,
+            folder_mode: "unconnected",
+            mount_dir: "",
+            target_dir: absDir,
+            elapsed_ms: elapsedMs()
+        )
+    }
+
+    // MARK: - Check (Read-Only Environment & TCC Probe)
+
+    let trusted = AXIsProcessTrusted()
+
+    if cmd == "check" {
+        let installed = FileManager.default.fileExists(atPath: kGeminiAppPath)
+        let app = getGeminiApp()
+        let running = (app != nil)
+        let acct = resolveAccountAndConnectedFolders()
+        var hasWindow: Bool? = nil
+        var hasSidebar: Bool? = nil
+        if trusted, let runningApp = app {
+            let axApp = AXUIElementCreateApplication(runningApp.processIdentifier)
+            if let mw = getMainWindow(axApp) {
+                hasWindow = true
+                hasSidebar = hasAnySidebarConversation(mw)
+            } else {
+                hasWindow = false
+                hasSidebar = false
+            }
+        }
+        if !trusted {
+            let hostApp = detectResponsibleHostApp()
+            return JSONResult(
+                ok: false,
+                code: HelperExitCode.missingAccessibility.rawValue,
+                error: missingAccessibilityMessage(hostApp: hostApp),
+                trusted: false,
+                host_app: hostApp,
+                gemini_installed: installed,
+                gemini_running: running,
+                account_state: acct.state.rawValue,
+                active_user_alias: acct.alias,
+                connected_folders: acct.connectedFolders,
+                elapsed_ms: elapsedMs()
+            )
+        }
+        let hostApp = detectResponsibleHostApp()
+        let ok = installed && acct.state != .ambiguousOrMissing
+        return JSONResult(
+            ok: ok,
+            code: ok ? 0 : (installed ? HelperExitCode.accountAmbiguous.rawValue : HelperExitCode.appUnavailable.rawValue),
+            message: ok ? "Environment and Accessibility permission ready" : (acct.error ?? "Gemini.app is not installed at /Applications/Gemini.app"),
+            error: ok ? nil : (acct.error ?? "Gemini.app is not installed at /Applications/Gemini.app"),
+            trusted: true,
+            host_app: hostApp,
+            gemini_installed: installed,
+            gemini_running: running,
+            main_window_available: hasWindow,
+            sidebar_visible: hasSidebar,
+            account_state: acct.state.rawValue,
+            active_user_alias: acct.alias,
+            connected_folders: acct.connectedFolders,
+            elapsed_ms: elapsedMs()
+        )
+    }
+
+    if !trusted {
+        let hostApp = detectResponsibleHostApp()
+        return JSONResult(
+            ok: false,
+            code: HelperExitCode.missingAccessibility.rawValue,
+            error: missingAccessibilityMessage(hostApp: hostApp),
+            trusted: false,
+            host_app: hostApp,
+            submission_state: cmd == "send" ? SubmissionOutcomeState.preSendFailed.rawValue : nil,
+            elapsed_ms: elapsedMs()
+        )
+    }
+
+    // MARK: - dismiss-modal (Safe Non-Destructive Stale Modal Cleanup)
+
+    if cmd == "dismiss-modal" {
+        let appRes = resolveGeminiApp(policy: .strictBackground)
+        guard let app = appRes.app else {
+            return JSONResult(ok: false, code: appRes.code.rawValue, policy: RunPolicy.strictBackground.rawValue, error: appRes.error, gemini_running: false, elapsed_ms: elapsedMs())
+        }
+        let axApp = AXUIElementCreateApplication(app.processIdentifier)
+        let winRes = resolveMainWindow(axApp, app: app, policy: .strictBackground)
+        guard winRes.window != nil else {
+            return JSONResult(ok: false, code: winRes.code.rawValue, policy: RunPolicy.strictBackground.rawValue, error: winRes.error, gemini_running: true, main_window_available: false, elapsed_ms: elapsedMs())
+        }
+        let modalRes = dismissModalDialogStrict(axApp, app: app, allowEscapeKey: true)
+        if modalRes.hadModal && !modalRes.dismissed {
+            return JSONResult(
+                ok: false,
+                code: HelperExitCode.slotUnhealthy.rawValue,
+                policy: RunPolicy.strictBackground.rawValue,
+                message: "modal_dismiss_failed",
+                error: "Residual modal dialog (\(modalRes.modalKind ?? "unknown")) detected and safe dismissal failed: \(modalRes.diagnostic ?? "unknown")",
+                gemini_running: true,
+                main_window_available: true,
+                modal_dismissed: false,
+                modal_kind: modalRes.modalKind,
+                modal_diagnostic: modalRes.diagnostic,
+                elapsed_ms: elapsedMs()
+            )
+        }
+        return JSONResult(
+            ok: true,
+            code: 0,
+            policy: RunPolicy.strictBackground.rawValue,
+            message: modalRes.hadModal ? "modal_dismissed" : "no_modal",
+            gemini_running: true,
+            main_window_available: true,
+            modal_dismissed: modalRes.hadModal,
+            modal_kind: modalRes.modalKind,
+            modal_diagnostic: modalRes.diagnostic,
+            elapsed_ms: elapsedMs()
+        )
+    }
+
+    // MARK: - dismiss-backup-prompt (strictly scoped to the backup-limit card)
+    if cmd == "dismiss-backup-prompt" {
+        func textIndicatesBackupLimit(_ text: String) -> Bool {
+            if text.isEmpty { return false }
+            let lower = text.lowercased()
+            if lower.contains("backup can’t be completed") ||
+               lower.contains("backup can't be completed") ||
+               lower.contains("backup limit") ||
+               lower.contains("failed backups") ||
+               lower.contains("continue without a backup") ||
+               text.contains("无法完成备份") ||
+               text.contains("备份上限") ||
+               text.contains("备份失败") ||
+               text.contains("不备份继续") {
+                return true
+            }
+            return false
+        }
+
+        func isContinueActionButton(_ el: AXUIElement) -> Bool {
+            guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
+            let id = axString(el, "AXIdentifier")
+            let d = axString(el, kAXDescriptionAttribute)
+            let t = axString(el, kAXTitleAttribute)
+            return id == "tab_stop_继续" || id == "tab_stop_Continue" ||
+                   d == "继续" || d == "Continue" ||
+                   t == "继续" || t == "Continue" ||
+                   d.hasPrefix("继续，") || d.hasPrefix("继续,") ||
+                   d.hasPrefix("Continue,") || d.hasPrefix("Continue，")
+        }
+
+        func isBackupLimitCard(_ el: AXUIElement) -> Bool {
+            let role = axString(el, kAXRoleAttribute)
+            guard role == "AXGroup" || role == "AXSheet" else { return false }
+            let hasSettingsLink = axFind(el, maxDepth: 4, pred: { child in
+                axString(child, kAXRoleAttribute) == "AXLink" &&
+                axString(child, "AXIdentifier") == "gemini://settings/tasks"
+            }) != nil
+            guard hasSettingsLink else { return false }
+            if textIndicatesBackupLimit(axString(el, kAXDescriptionAttribute)) { return true }
+            return axFind(el, maxDepth: 3, pred: { child in
+                let r = axString(child, kAXRoleAttribute)
+                guard r == "AXHeading" || r == "AXStaticText" else { return false }
+                return textIndicatesBackupLimit(axString(child, kAXDescriptionAttribute)) ||
+                       textIndicatesBackupLimit(axString(child, kAXValueAttribute)) ||
+                       textIndicatesBackupLimit(axString(child, kAXTitleAttribute))
+            }) != nil
+        }
+
+        func findBackupContinueButton(_ win: AXUIElement) -> AXUIElement? {
+            var cards: [AXUIElement] = []
+            axFindAll(win, maxDepth: 25, pred: { isBackupLimitCard($0) }, out: &cards)
+            var candidates: [AXUIElement] = []
+            for card in cards {
+                var buttons: [AXUIElement] = []
+                axFindAll(card, maxDepth: 4, pred: isContinueActionButton, out: &buttons)
+                for button in buttons where !candidates.contains(where: { CFEqual($0, button) }) {
+                    candidates.append(button)
+                }
+            }
+            return candidates.count == 1 ? candidates.first : nil
+        }
+
+        let appRes = resolveGeminiApp(policy: .strictBackground)
+        guard let app = appRes.app else {
+            return JSONResult(ok: false, code: appRes.code.rawValue, policy: RunPolicy.strictBackground.rawValue, error: appRes.error, gemini_running: false, backup_skipped: false, elapsed_ms: elapsedMs())
+        }
+        let axApp = AXUIElementCreateApplication(app.processIdentifier)
+        let winRes = resolveMainWindow(axApp, app: app, policy: .strictBackground)
+        guard let win = winRes.window else {
+            return JSONResult(ok: false, code: winRes.code.rawValue, policy: RunPolicy.strictBackground.rawValue, error: winRes.error, gemini_running: true, main_window_available: false, backup_skipped: false, elapsed_ms: elapsedMs())
+        }
+        guard let btn = findBackupContinueButton(win) else {
+            return JSONResult(ok: true, code: 0, policy: RunPolicy.strictBackground.rawValue, message: "no_backup_prompt", gemini_running: true, main_window_available: true, backup_skipped: false, elapsed_ms: elapsedMs())
+        }
+        guard let expected = parseFlagValue("--expected-account"), !expected.isEmpty,
+              let cid = parseFlagValue("--conv-id"), !cid.isEmpty else {
+            return JSONResult(ok: true, code: 0, message: "backup_prompt_requires_target", backup_skipped: false)
+        }
+        let account = resolveAccountAndConnectedFolders()
+        guard account.state != .ambiguousOrMissing, matchesExpectedAccount(expected, actualAccount: account.alias) else {
+            return JSONResult(ok: false, code: HelperExitCode.accountAmbiguous.rawValue, error: "Account changed before backup confirmation")
+        }
+        let search = findSidebarConversationWithScroll(axApp, convId: cid)
+        defer { restoreSidebarScroll(axApp, search: search) }
+        guard let current = getMainWindow(axApp), CFEqual(current, win),
+              let row = search.item,
+              row.badge == .needsAttention, isElementOrRowSelected(row.element),
+              let liveBtn = findBackupContinueButton(current), CFEqual(liveBtn, btn),
+              axBool(liveBtn, kAXEnabledAttribute) == true,
+              isDescendantStrict(liveBtn, of: current, maxHops: 32) else {
+            return JSONResult(ok: false, code: HelperExitCode.slotUnhealthy.rawValue, error: "Backup target is no longer selected")
+        }
+        _ = axPress(liveBtn)
+        let cleared = waitUntil(timeoutSec: 2.0, intervalMs: 100) {
+            guard let wNow = getMainWindow(axApp) else { return false }
+            return findBackupContinueButton(wNow) == nil
+        }
+        return JSONResult(
+            ok: cleared,
+            code: cleared ? 0 : HelperExitCode.slotUnhealthy.rawValue,
+            policy: RunPolicy.strictBackground.rawValue,
+            message: cleared ? "backup_prompt_dismissed" : "backup_prompt_press_sent",
+            gemini_running: true,
+            main_window_available: true,
+            backup_skipped: cleared,
+            elapsed_ms: elapsedMs()
+        )
+    }
+
+    // MARK: - conv-status (Strict Read-Only unless explicit whitelist allows single tool approval)
+
+    if cmd == "conv-status" {
+        guard let convId = parseFlagValue("--conv-id"), !convId.isEmpty else {
+            return JSONResult(ok: false, code: HelperExitCode.invalidArgs.rawValue, error: "conv-status requires --conv-id")
+        }
+        let expectedAccount = parseFlagValue("--expected-account") ?? ""
+        let allowTools = Set(parseMultiFlagValues("--allow-tool"))
+        let projectDirFlag = parseFlagValue("--project-dir") ?? ""
+        let expectedDevInoFlag = parseFlagValue("--expected-dev-ino") ?? ""
+        let verifyIdle = hasFlag("--verify-idle")
+        var accountVerified = false
+        if !expectedAccount.isEmpty {
+            let acctNow = resolveAccountAndConnectedFolders()
+            if acctNow.state == .ambiguousOrMissing || !matchesExpectedAccount(expectedAccount, actualAccount: acctNow.alias) {
+                return JSONResult(
+                    ok: false,
+                    code: HelperExitCode.accountAmbiguous.rawValue,
+                    policy: RunPolicy.strictBackground.rawValue,
+                    error: "Active account does not match lease account \(expectedAccount) or is ambiguous; refusing side effects",
+                    account_state: acctNow.state.rawValue,
+                    active_user_alias: acctNow.alias,
+                    conv_id: convId,
+                    account_verified: false,
+                    elapsed_ms: elapsedMs()
+                )
+            }
+            accountVerified = true
+        }
+        let appRes = resolveGeminiApp(policy: .strictBackground)
+        guard let app = appRes.app else {
+            return JSONResult(ok: false, code: appRes.code.rawValue, policy: RunPolicy.strictBackground.rawValue, error: appRes.error, gemini_running: false, conv_id: convId, elapsed_ms: elapsedMs())
+        }
+        let axApp = AXUIElementCreateApplication(app.processIdentifier)
+        let winRes = resolveMainWindow(axApp, app: app, policy: .strictBackground)
+        guard winRes.window != nil else {
+            return JSONResult(ok: false, code: winRes.code.rawValue, policy: RunPolicy.strictBackground.rawValue, error: winRes.error, gemini_running: true, main_window_available: false, conv_id: convId, elapsed_ms: elapsedMs())
+        }
+        let sbRes = checkOrEnsureSidebarVisible(axApp, policy: .strictBackground)
+        guard sbRes.ok else {
+            return JSONResult(ok: false, code: sbRes.code.rawValue, policy: RunPolicy.strictBackground.rawValue, error: sbRes.error, gemini_running: true, main_window_available: true, sidebar_visible: false, conv_id: convId, elapsed_ms: elapsedMs())
+        }
+
+        let search = findSidebarConversationWithScroll(axApp, convId: convId)
+        defer { restoreSidebarScroll(axApp, search: search) }
+        guard let item = search.item else {
+            return JSONResult(
+                ok: true,
+                code: 0,
+                policy: RunPolicy.strictBackground.rawValue,
+                message: "Target conversation not found in sidebar",
+                gemini_running: true,
+                conv_id: convId,
+                conv_found: false,
+                badge: ConversationBadge.unknown.rawValue,
+                elapsed_ms: elapsedMs()
+            )
+        }
+
+        var currentItem = item
+        var convFoundNow = true
+        var selectedNow = isElementOrRowSelected(currentItem.element)
+        var waitingTool: String? = nil
+        var approvedTool: String? = nil
+        var hasStopOut: Bool? = nil
+        var stopButtonState = "unprobed"
+        var confirmErr: String? = nil
+
+        func probeStopStrict(_ w: AXUIElement) {
+            switch hasStopButtonStrict(w) {
+            case .some(true):
+                hasStopOut = true
+                stopButtonState = "present"
+            case .some(false):
+                hasStopOut = false
+                stopButtonState = "absent"
+            case .none:
+                hasStopOut = nil
+                stopButtonState = "uncertain"
+            }
+            // 探测结束后必须立即复核同一主窗口、目标会话仍存在、仍处于选中态及最新徽标，防止探测期间失选导致旧选中态漏放！
+            guard let wPost = getMainWindow(axApp),
+                  CFEqual(wPost, w) else {
+                selectedNow = false
+                hasStopOut = nil
+                stopButtonState = "uncertain"
+                return
+            }
+            guard let afterItem = findSidebarConversationById(wPost, convId: convId) else {
+                convFoundNow = false
+                selectedNow = false
+                hasStopOut = nil
+                stopButtonState = "uncertain"
+                return
+            }
+            currentItem = afterItem
+            let stillSelected = isElementOrRowSelected(afterItem.element)
+            selectedNow = stillSelected
+            if !stillSelected {
+                hasStopOut = nil
+                stopButtonState = "uncertain"
+            }
+        }
+
+        if currentItem.badge == .needsAttention {
+            let sel = selectConversationStrict(axApp, convId: convId, item: currentItem)
+            if sel.ok, let wNow = getMainWindow(axApp) {
+                if let refreshed = findSidebarConversationById(wNow, convId: convId) {
+                    currentItem = refreshed
+                    selectedNow = isElementOrRowSelected(refreshed.element)
+                } else {
+                    selectedNow = false
+                }
+                if selectedNow {
+                    let acctGuard: () -> (error: String, isAccountDrift: Bool)? = {
+                        if !expectedAccount.isEmpty {
+                            let aNow = resolveAccountAndConnectedFolders()
+                            if aNow.state == .ambiguousOrMissing || !matchesExpectedAccount(expectedAccount, actualAccount: aNow.alias) {
+                                return ("Active account changed or became ambiguous before Allow click (expected \(expectedAccount)); refusing auto-approval", true)
+                            }
+                        }
+                        guard let wChk = getMainWindow(axApp),
+                              let curChk = findSidebarConversationById(wChk, convId: convId),
+                              isElementOrRowSelected(curChk.element) else {
+                            return ("Target conversation lost selection before Allow click; refusing auto-approval", false)
+                        }
+                        return nil
+                    }
+                    let insp = inspectOrApproveToolConfirmation(
+                        wNow,
+                        allowedTools: allowTools,
+                        projectDir: projectDirFlag,
+                        expectedDevIno: expectedDevInoFlag,
+                        prePressGuard: acctGuard
+                    )
+                    if insp.accountDrift {
+                        return JSONResult(
+                            ok: false,
+                            code: HelperExitCode.accountAmbiguous.rawValue,
+                            policy: RunPolicy.strictBackground.rawValue,
+                            error: insp.error,
+                            conv_id: convId,
+                            conv_found: true,
+                            conv_selected: selectedNow,
+                            badge: currentItem.badge.rawValue,
+                            account_verified: false,
+                            elapsed_ms: elapsedMs()
+                        )
+                    }
+                    waitingTool = insp.detectedToolName
+                    approvedTool = insp.approvedToolName
+                    confirmErr = insp.error
+                    probeStopStrict(wNow)
+                }
+            }
+        } else {
+            if verifyIdle && !selectedNow {
+                let sel = selectConversationStrict(axApp, convId: convId, item: currentItem)
+                if sel.ok, let wNow = getMainWindow(axApp),
+                   let refreshed = findSidebarConversationById(wNow, convId: convId) {
+                    currentItem = refreshed
+                    selectedNow = isElementOrRowSelected(refreshed.element)
+                }
+            }
+            if selectedNow, let wNow = getMainWindow(axApp) {
+                if let refreshed = findSidebarConversationById(wNow, convId: convId) {
+                    currentItem = refreshed
+                    selectedNow = isElementOrRowSelected(refreshed.element)
+                } else {
+                    selectedNow = false
+                }
+                if selectedNow {
+                    probeStopStrict(wNow)
+                }
+            }
+        }
+
+        // 若启用了 --verify-idle 且传入了 --expected-account，则在完成正文探测后再二次复核账号一致性
+        if !expectedAccount.isEmpty {
+            let acctAfter = resolveAccountAndConnectedFolders()
+            if acctAfter.state == .ambiguousOrMissing || !matchesExpectedAccount(expectedAccount, actualAccount: acctAfter.alias) {
+                return JSONResult(
+                    ok: false,
+                    code: HelperExitCode.accountAmbiguous.rawValue,
+                    policy: RunPolicy.strictBackground.rawValue,
+                    error: "Active account changed or became ambiguous during idle check (expected \(expectedAccount))",
+                    account_state: acctAfter.state.rawValue,
+                    active_user_alias: acctAfter.alias,
+                    conv_id: convId,
+                    conv_found: true,
+                    conv_selected: selectedNow,
+                    badge: currentItem.badge.rawValue,
+                    account_verified: false,
+                    elapsed_ms: elapsedMs()
+                )
+            }
+            accountVerified = true
+        }
+
+        let inProg = (currentItem.badge == .inProgress) || (hasStopOut == true)
+        return JSONResult(
+            ok: true,
+            code: 0,
+            policy: RunPolicy.strictBackground.rawValue,
+            message: "status_ok",
+            error: confirmErr,
+            gemini_running: true,
+            conv_id: convId,
+            conv_found: convFoundNow,
+            conv_selected: selectedNow,
+            badge: convFoundNow ? currentItem.badge.rawValue : ConversationBadge.unknown.rawValue,
+            in_progress: convFoundNow ? inProg : false,
+            pending_send: convFoundNow && (currentItem.badge == .pendingSend),
+            needs_attention: convFoundNow && (currentItem.badge == .needsAttention && approvedTool == nil),
+            failed_badge: convFoundNow && (currentItem.badge == .failed),
+            has_stop_button: hasStopOut,
+            stop_button_state: stopButtonState,
+            account_verified: (!expectedAccount.isEmpty ? accountVerified : nil),
+            sidebar_desc: currentItem.desc,
+            waiting_tool_name: waitingTool,
+            tool_allowed: approvedTool,
+            elapsed_ms: elapsedMs()
+        )
+    }
+
+    // MARK: - send (Strict-Background Targeted Conversation Send, Never Pops Folder Menu)
+
+    if cmd == "send" {
+        guard let convId = parseFlagValue("--conv-id"), !convId.isEmpty,
+              let mountDirRaw = parseFlagValue("--mount-dir"), !mountDirRaw.isEmpty,
+              let prompt = parseFlagValue("--prompt"), !prompt.isEmpty else {
+            return JSONResult(
+                ok: false,
+                code: HelperExitCode.invalidArgs.rawValue,
+                error: "send requires --conv-id, --mount-dir, and --prompt",
+                submission_state: SubmissionOutcomeState.preSendFailed.rawValue
+            )
+        }
+        let skipPostWait = hasFlag("--skip-post-wait")
+        let expectedAccount = parseFlagValue("--expected-account") ?? ""
+        let mountCanonical = canonicalPath(mountDirRaw)
+
+        let acct = resolveAccountAndConnectedFolders()
+        if acct.state == .ambiguousOrMissing {
+            return JSONResult(
+                ok: false,
+                code: HelperExitCode.accountAmbiguous.rawValue,
+                policy: RunPolicy.strictBackground.rawValue,
+                error: acct.error,
+                account_state: acct.state.rawValue,
+                submission_state: SubmissionOutcomeState.preSendFailed.rawValue,
+                elapsed_ms: elapsedMs()
+            )
+        }
+        guard matchesExpectedAccount(expectedAccount, actualAccount: acct.alias) else {
+            return JSONResult(
+                ok: false,
+                code: HelperExitCode.accountAmbiguous.rawValue,
+                policy: RunPolicy.strictBackground.rawValue,
+                error: "Active account changed to \(acct.alias ?? "unknown") (lease requires \(expectedAccount)); aborting before send",
+                account_state: acct.state.rawValue,
+                active_user_alias: acct.alias,
+                mount_dir: mountCanonical,
+                submission_state: SubmissionOutcomeState.preSendFailed.rawValue,
+                elapsed_ms: elapsedMs()
+            )
+        }
+        guard acct.connectedFolders.contains(mountCanonical) else {
+            return JSONResult(
+                ok: false,
+                code: HelperExitCode.unmountedOrNoSlot.rawValue,
+                policy: RunPolicy.strictBackground.rawValue,
+                error: "Mount directory \(mountCanonical) is not authorized for current account (\(acct.alias ?? "")); refusing send",
+                account_state: acct.state.rawValue,
+                active_user_alias: acct.alias,
+                mount_dir: mountCanonical,
+                submission_state: SubmissionOutcomeState.preSendFailed.rawValue,
+                elapsed_ms: elapsedMs()
+            )
+        }
+
+        let appRes = resolveGeminiApp(policy: .strictBackground)
+        guard let app = appRes.app else {
+            return JSONResult(ok: false, code: appRes.code.rawValue, policy: RunPolicy.strictBackground.rawValue, error: appRes.error, submission_state: SubmissionOutcomeState.preSendFailed.rawValue, elapsed_ms: elapsedMs())
+        }
+        let axApp = AXUIElementCreateApplication(app.processIdentifier)
+        let winRes = resolveMainWindow(axApp, app: app, policy: .strictBackground)
+        guard winRes.window != nil else {
+            return JSONResult(ok: false, code: winRes.code.rawValue, policy: RunPolicy.strictBackground.rawValue, error: winRes.error, submission_state: SubmissionOutcomeState.preSendFailed.rawValue, elapsed_ms: elapsedMs())
+        }
+        // 发送前兜底防御：检测并安全关闭残留的 Rename this chat 或同类模态确认弹窗，防止后续任务卡死
+        let preSendModal = dismissModalDialogStrict(axApp, app: app, allowEscapeKey: true)
+        if preSendModal.hadModal && !preSendModal.dismissed {
+            return JSONResult(
+                ok: false,
+                code: HelperExitCode.slotUnhealthy.rawValue,
+                policy: RunPolicy.strictBackground.rawValue,
+                error: "Residual modal dialog (\(preSendModal.modalKind ?? "unknown")) detected before send and auto-dismiss failed: \(preSendModal.diagnostic ?? "unknown")",
+                conv_id: convId,
+                modal_dismissed: false,
+                modal_kind: preSendModal.modalKind,
+                modal_diagnostic: preSendModal.diagnostic,
+                submission_state: SubmissionOutcomeState.preSendFailed.rawValue,
+                elapsed_ms: elapsedMs()
+            )
+        }
+        let sbRes = checkOrEnsureSidebarVisible(axApp, policy: .strictBackground)
+        guard sbRes.ok else {
+            return JSONResult(ok: false, code: sbRes.code.rawValue, policy: RunPolicy.strictBackground.rawValue, error: sbRes.error, submission_state: SubmissionOutcomeState.preSendFailed.rawValue, elapsed_ms: elapsedMs())
+        }
+
+        let search = findSidebarConversationWithScroll(axApp, convId: convId)
+        defer { restoreSidebarScroll(axApp, search: search) }
+        guard let item = search.item else {
+            return JSONResult(ok: false, code: HelperExitCode.conversationLost.rawValue, policy: RunPolicy.strictBackground.rawValue, error: "Target conversation \(convId) not found in sidebar", conv_id: convId, conv_found: false, submission_state: SubmissionOutcomeState.preSendFailed.rawValue, elapsed_ms: elapsedMs())
+        }
+
+        if item.badge == .inProgress || item.badge == .pendingSend || item.badge == .needsAttention || item.badge == .failed || item.badge == .unknown {
+            return JSONResult(
+                ok: false,
+                code: HelperExitCode.slotUnhealthy.rawValue,
+                policy: RunPolicy.strictBackground.rawValue,
+                error: "Target conversation \(convId) has badge state \(item.badge.rawValue); refusing send",
+                conv_id: convId,
+                conv_found: true,
+                badge: item.badge.rawValue,
+                pending_send: (item.badge == .pendingSend),
+                submission_state: SubmissionOutcomeState.preSendFailed.rawValue,
+                elapsed_ms: elapsedMs()
+            )
+        }
+
+        let sel = selectConversationStrict(axApp, convId: convId, item: item)
+        guard sel.ok, let mwNow = getMainWindow(axApp) else {
+            return JSONResult(ok: false, code: HelperExitCode.sendFailed.rawValue, policy: RunPolicy.strictBackground.rawValue, error: "Could not confirm selection of target conversation \(convId)", ax_error_code: sel.axErr?.rawValue, conv_id: convId, submission_state: SubmissionOutcomeState.preSendFailed.rawValue, elapsed_ms: elapsedMs())
+        }
+
+        let preSendStop = hasStopButtonStrict(mwNow)
+        if preSendStop != false {
+            let preSendStopState = (preSendStop == true) ? "present" : "uncertain"
+            return JSONResult(ok: false, code: HelperExitCode.slotUnhealthy.rawValue, policy: RunPolicy.strictBackground.rawValue, error: "Conversation \(convId) has active stop_button or uncertain AX state; refusing send", conv_id: convId, has_stop_button: preSendStop, stop_button_state: preSendStopState, submission_state: SubmissionOutcomeState.preSendFailed.rawValue, elapsed_ms: elapsedMs())
+        }
+
+        let mountBase = URL(fileURLWithPath: mountCanonical).lastPathComponent
+        let dupBase = hasDuplicateFolderBasename(targetCanonical: mountCanonical, connectedFolders: acct.connectedFolders)
+        let chipOk = hasExactFolderChip(
+            mwNow,
+            expectedName: mountBase,
+            expectedCanonicalPath: dupBase ? mountCanonical : nil
+        )
+        guard chipOk else {
+            let reason = dupBase
+                ? "Duplicate folder names and no exact path in the UI. Refusing to send."
+                : "Expected folder chip missing. Refusing to send."
+            return JSONResult(
+                ok: false,
+                code: HelperExitCode.unmountedOrNoSlot.rawValue,
+                policy: RunPolicy.strictBackground.rawValue,
+                error: reason,
+                mount_dir: mountCanonical,
+                conv_id: convId,
+                submission_state: SubmissionOutcomeState.preSendFailed.rawValue,
+                elapsed_ms: elapsedMs()
+            )
+        }
+
+        let detectedModelName = detectCurrentModelNameReadOnly(mwNow)
+
+        let sub = submitPromptStrict(
+            axApp,
+            convId: convId,
+            prompt: prompt,
+            skipPostWait: skipPostWait,
+            expectedAccount: expectedAccount,
+            mountCanonical: mountCanonical
+        )
+        return JSONResult(
+            ok: sub.state == .confirmed,
+            code: sub.code.rawValue,
+            policy: RunPolicy.strictBackground.rawValue,
+            message: sub.state == .confirmed ? "sent_confirmed" : sub.state.rawValue,
+            error: sub.error,
+            ax_error_code: sub.axError?.rawValue,
+            account_state: acct.state.rawValue,
+            active_user_alias: acct.alias,
+            mount_dir: mountCanonical,
+            conv_id: convId,
+            conv_found: true,
+            pending_send: (sub.state == .pendingSend),
+            modal_dismissed: preSendModal.hadModal ? true : nil,
+            modal_kind: preSendModal.modalKind,
+            modal_diagnostic: preSendModal.diagnostic,
+            submission_state: sub.state.rawValue,
+            draft_protected: sub.draftProtected,
+            draft_len: sub.draftLen > 0 ? sub.draftLen : nil,
+            ui_model_name: detectedModelName,
+            elapsed_ms: elapsedMs()
+        )
+    }
+
+    // MARK: - stop (Strict Targeted Stop: Never Confuses pendingSend/unknown with Stopped!)
+
+    if cmd == "stop" {
+        guard let convId = parseFlagValue("--conv-id"), !convId.isEmpty else {
+            return JSONResult(ok: false, code: HelperExitCode.invalidArgs.rawValue, error: "stop requires --conv-id", stopped: false)
+        }
+        let expectedAccount = parseFlagValue("--expected-account") ?? ""
+        if !expectedAccount.isEmpty {
+            let acctNow = resolveAccountAndConnectedFolders()
+            if acctNow.state == .ambiguousOrMissing || !matchesExpectedAccount(expectedAccount, actualAccount: acctNow.alias) {
+                return JSONResult(
+                    ok: false,
+                    code: HelperExitCode.accountAmbiguous.rawValue,
+                    policy: RunPolicy.strictBackground.rawValue,
+                    error: "Active account does not match lease account \(expectedAccount) or is ambiguous; refusing stop",
+                    account_state: acctNow.state.rawValue,
+                    active_user_alias: acctNow.alias,
+                    conv_id: convId,
+                    stopped: false,
+                    elapsed_ms: elapsedMs()
+                )
+            }
+        }
+        let waitSec = Double(parseFlagValue("--wait-sec") ?? "") ?? 15.0
+        let appRes = resolveGeminiApp(policy: .strictBackground)
+        guard let app = appRes.app else {
+            return JSONResult(ok: false, code: appRes.code.rawValue, policy: RunPolicy.strictBackground.rawValue, error: appRes.error, conv_id: convId, stopped: false, elapsed_ms: elapsedMs())
+        }
+        let axApp = AXUIElementCreateApplication(app.processIdentifier)
+        let winRes = resolveMainWindow(axApp, app: app, policy: .strictBackground)
+        guard winRes.window != nil else {
+            return JSONResult(ok: false, code: winRes.code.rawValue, policy: RunPolicy.strictBackground.rawValue, error: winRes.error, conv_id: convId, stopped: false, elapsed_ms: elapsedMs())
+        }
+        let preStopModal = dismissModalDialogStrict(axApp, app: app, allowEscapeKey: true)
+        if preStopModal.hadModal && !preStopModal.dismissed {
+            return JSONResult(ok: false, code: HelperExitCode.slotUnhealthy.rawValue, policy: RunPolicy.strictBackground.rawValue, error: "Residual modal dialog detected before stop and auto-dismiss failed: \(preStopModal.diagnostic ?? "unknown")", conv_id: convId, modal_dismissed: false, modal_kind: preStopModal.modalKind, modal_diagnostic: preStopModal.diagnostic, stopped: false, elapsed_ms: elapsedMs())
+        }
+        let sbRes = checkOrEnsureSidebarVisible(axApp, policy: .strictBackground)
+        guard sbRes.ok else {
+            return JSONResult(ok: false, code: sbRes.code.rawValue, policy: RunPolicy.strictBackground.rawValue, error: sbRes.error, conv_id: convId, stopped: false, elapsed_ms: elapsedMs())
+        }
+
+        let search = findSidebarConversationWithScroll(axApp, convId: convId)
+        defer { restoreSidebarScroll(axApp, search: search) }
+        guard let item = search.item else {
+            return JSONResult(ok: false, code: HelperExitCode.conversationLost.rawValue, policy: RunPolicy.strictBackground.rawValue, error: "Conversation \(convId) not found", conv_id: convId, conv_found: false, stopped: false, elapsed_ms: elapsedMs())
+        }
+
+        // pendingSend 或 unknown（如 AX 属性读取失败）无法确认停止，直接返回 stopped=false 交由上层隔离！
+        if item.badge == .pendingSend || item.badge == .unknown {
+            return JSONResult(
+                ok: false,
+                code: HelperExitCode.submissionUnknown.rawValue,
+                policy: RunPolicy.strictBackground.rawValue,
+                error: "Conversation state is \(item.badge.rawValue); cannot confirm stopped, quarantining slot",
+                conv_id: convId,
+                conv_found: true,
+                badge: item.badge.rawValue,
+                pending_send: (item.badge == .pendingSend),
+                stopped: false,
+                elapsed_ms: elapsedMs()
+            )
+        }
+
+        let sel = selectConversationStrict(axApp, convId: convId, item: item)
+        guard sel.ok, let mw = getMainWindow(axApp) else {
+            return JSONResult(ok: false, code: HelperExitCode.sendFailed.rawValue, policy: RunPolicy.strictBackground.rawValue, error: "Failed to switch to target conversation \(convId)", conv_id: convId, stopped: false, elapsed_ms: elapsedMs())
+        }
+
+        // 切入后重新 fresh 读取目标会话选中态、徽标与 stop_button（绝不沿用切换前缓存状态！）
+        guard let freshItem = findSidebarConversationById(mw, convId: convId),
+              isElementOrRowSelected(freshItem.element),
+              freshItem.badge != .pendingSend,
+              freshItem.badge != .unknown else {
+            return JSONResult(ok: false, code: HelperExitCode.submissionUnknown.rawValue, policy: RunPolicy.strictBackground.rawValue, error: "Conversation lost selection or entered pendingSend/unknown after switching; cannot confirm stop", conv_id: convId, stopped: false, elapsed_ms: elapsedMs())
+        }
+
+        func pressStopButtonGuarded(_ sbtn: AXUIElement) -> JSONResult? {
+            if !expectedAccount.isEmpty {
+                let acctStop = resolveAccountAndConnectedFolders()
+                if acctStop.state == .ambiguousOrMissing || !matchesExpectedAccount(expectedAccount, actualAccount: acctStop.alias) {
+                    return JSONResult(ok: false, code: HelperExitCode.accountAmbiguous.rawValue, policy: RunPolicy.strictBackground.rawValue, error: "Active account drifted or became ambiguous before clicking stop; aborting", conv_id: convId, stopped: false, elapsed_ms: elapsedMs())
+                }
+            }
+            guard let wPreStop = getMainWindow(axApp),
+                  let selPreStop = findSidebarConversationById(wPreStop, convId: convId),
+                  isElementOrRowSelected(selPreStop.element) else {
+                return JSONResult(ok: false, code: HelperExitCode.submissionUnknown.rawValue, policy: RunPolicy.strictBackground.rawValue, error: "Target conversation lost selection before clicking stop; aborting", conv_id: convId, stopped: false, elapsed_ms: elapsedMs())
+            }
+            let perr = axPress(sbtn)
+            if perr != .success {
+                return JSONResult(ok: false, code: HelperExitCode.sendFailed.rawValue, policy: RunPolicy.strictBackground.rawValue, error: "Failed to press stop_button", ax_error_code: perr.rawValue, conv_id: convId, stopped: false, elapsed_ms: elapsedMs())
+            }
+            return nil
+        }
+
+        var sawStopButton = false
+        var stopClicked = false
+        switch findStopButtonStrict(mw, maxDepth: 18) {
+        case .uncertain(_):
+            return JSONResult(ok: false, code: HelperExitCode.submissionUnknown.rawValue, policy: RunPolicy.strictBackground.rawValue, error: "Unable to reliably read stop_button state; refusing false stop report", conv_id: convId, stopped: false, elapsed_ms: elapsedMs())
+        case .found(let sbtn):
+            sawStopButton = true
+            if let errRes = pressStopButtonGuarded(sbtn) {
+                return errRes
+            }
+            stopClicked = true
+        case .notFound:
+            break
+        }
+
+        // 所有成功停止路径（包括初始已见无 stop_button 的场景）统一经过下方连续两拍稳定验证，绝不单拍捷径放行；
+        // 若初始因重连/过渡态未见 stop_button 而等待期间重新出现，则在循环内立即补点一次！
+        var lastBadge: ConversationBadge = freshItem.badge
+        var lastHasStop: Bool? = sawStopButton
+        var lastSidebarDesc: String? = freshItem.desc
+        var sawUncertain = false
+        var stableStreak = 0
+        var pressAbortResult: JSONResult? = nil
+        let stoppedOk = waitUntil(timeoutSec: max(1.0, waitSec), intervalMs: 200) {
+            guard let wNow = getMainWindow(axApp),
+                  let cur = findSidebarConversationById(wNow, convId: convId),
+                  isElementOrRowSelected(cur.element) else {
+                lastBadge = .unknown
+                lastHasStop = nil
+                sawUncertain = true
+                return true // 立即中止等待并判定失败，绝不允许后续侥幸放行！
+            }
+            lastBadge = cur.badge
+            lastSidebarDesc = cur.desc
+            if cur.badge == .pendingSend || cur.badge == .unknown {
+                sawUncertain = true
+                return true
+            }
+            switch findStopButtonStrict(wNow, maxDepth: 18) {
+            case .uncertain(_):
+                lastHasStop = nil
+                sawUncertain = true
+                return true
+            case .found(let lateBtn):
+                lastHasStop = true
+                sawStopButton = true
+                stableStreak = 0
+                if !stopClicked {
+                    if let errRes = pressStopButtonGuarded(lateBtn) {
+                        pressAbortResult = errRes
+                        return true
+                    }
+                    stopClicked = true
+                }
+                return false
+            case .notFound:
+                lastHasStop = false
+                if isStableStoppedBadge(cur.badge) {
+                    stableStreak += 1
+                    return stableStreak >= 2
+                }
+                stableStreak = 0
+                return false
+            }
+        }
+        if let errRes = pressAbortResult {
+            return errRes
+        }
+        if stoppedOk && !sawUncertain && stableStreak >= 2 && !expectedAccount.isEmpty {
+            let acctEnd = resolveAccountAndConnectedFolders()
+            if acctEnd.state == .ambiguousOrMissing || !matchesExpectedAccount(expectedAccount, actualAccount: acctEnd.alias) {
+                return JSONResult(
+                    ok: false,
+                    code: HelperExitCode.accountAmbiguous.rawValue,
+                    policy: RunPolicy.strictBackground.rawValue,
+                    error: "Active account drifted or became ambiguous before stop confirmation completed; refusing stop confirmation",
+                    conv_id: convId,
+                    stopped: false,
+                    elapsed_ms: elapsedMs()
+                )
+            }
+        }
+        let finalStopped = stoppedOk && !sawUncertain && stableStreak >= 2
+        let stopBtnStateOut: String = {
+            if let hs = lastHasStop { return hs ? "present" : "absent" }
+            return "uncertain"
+        }()
+        let failMsg = classifyStopFailureMessage(sawUncertain: sawUncertain, sawStopButton: sawStopButton, lastBadge: lastBadge)
+        let errText: String? = {
+            if finalStopped { return nil }
+            if failMsg == "stop_button_absent_while_in_progress" {
+                return "Sidebar stays inProgress without a visible stop_button (stale stream or UI desync); cannot click stop, quarantining slot"
+            }
+            return "Stop confirmation failed (badge=\(lastBadge.rawValue), stop_button=\(stopBtnStateOut), uncertain=\(sawUncertain)); quarantining slot"
+        }()
+        return JSONResult(
+            ok: finalStopped,
+            code: finalStopped ? 0 : HelperExitCode.submissionUnknown.rawValue,
+            policy: RunPolicy.strictBackground.rawValue,
+            message: finalStopped ? "stopped_confirmed" : failMsg,
+            error: errText,
+            conv_id: convId,
+            conv_found: true,
+            badge: lastBadge.rawValue,
+            pending_send: (lastBadge == .pendingSend),
+            has_stop_button: lastHasStop,
+            stop_button_state: stopBtnStateOut,
+            sidebar_desc: lastSidebarDesc,
+            stopped: finalStopped,
+            elapsed_ms: elapsedMs()
+        )
+    }
+
+    // MARK: - prepare-slot (Explicit Maintenance Only — Refused Under strict-background!)
+
+    if cmd == "prepare-slot" {
+        guard policy == .explicitSetup else {
+            return JSONResult(
+                ok: false,
+                code: HelperExitCode.strictBackgroundBlocked.rawValue,
+                policy: policy.rawValue,
+                error: "prepare-slot interacts with folder menus and is forbidden under strict-background policy; pass --policy explicit-setup",
+                elapsed_ms: elapsedMs()
+            )
+        }
+        guard let mountRaw = parseFlagValue("--mount-dir"), !mountRaw.isEmpty,
+              let projRaw = parseFlagValue("--project-dir"), !projRaw.isEmpty else {
+            return JSONResult(ok: false, code: HelperExitCode.invalidArgs.rawValue, error: "prepare-slot requires --mount-dir and --project-dir")
+        }
+        let mountCanonical = canonicalPath(mountRaw)
+        let projCanonical = canonicalPath(projRaw)
+        let acct = resolveAccountAndConnectedFolders()
+        let expectedAccount = parseFlagValue("--expected-account") ?? ""
+        if acct.state == .ambiguousOrMissing || !matchesExpectedAccount(expectedAccount, actualAccount: acct.alias) {
+            return JSONResult(ok: false, code: HelperExitCode.accountAmbiguous.rawValue, policy: policy.rawValue, error: acct.error, elapsed_ms: elapsedMs())
+        }
+        guard acct.connectedFolders.contains(mountCanonical), isPath(projCanonical, under: mountCanonical) else {
+            return JSONResult(ok: false, code: HelperExitCode.unmountedOrNoSlot.rawValue, policy: policy.rawValue, error: "Mount directory is unauthorized or project directory is outside mount directory", mount_dir: mountCanonical, target_dir: projCanonical, elapsed_ms: elapsedMs())
+        }
+
+        let appRes = resolveGeminiApp(policy: .explicitSetup)
+        guard let app = appRes.app else {
+            return JSONResult(ok: false, code: appRes.code.rawValue, policy: policy.rawValue, error: appRes.error, elapsed_ms: elapsedMs())
+        }
+        let axApp = AXUIElementCreateApplication(app.processIdentifier)
+        let winRes = resolveMainWindow(axApp, app: app, policy: .explicitSetup)
+        guard let mw = winRes.window else {
+            return JSONResult(ok: false, code: winRes.code.rawValue, policy: policy.rawValue, error: winRes.error, elapsed_ms: elapsedMs())
+        }
+        let prePrepModal = dismissModalDialogStrict(axApp, app: app, allowEscapeKey: true)
+        if prePrepModal.hadModal && !prePrepModal.dismissed {
+            return JSONResult(ok: false, code: HelperExitCode.slotUnhealthy.rawValue, policy: policy.rawValue, error: "Residual modal dialog detected before prepare-slot and auto-dismiss failed: \(prePrepModal.diagnostic ?? "unknown")", modal_dismissed: false, modal_kind: prePrepModal.modalKind, modal_diagnostic: prePrepModal.diagnostic, elapsed_ms: elapsedMs())
+        }
+        let sbRes = checkOrEnsureSidebarVisible(axApp, policy: .explicitSetup)
+        guard sbRes.ok else {
+            return JSONResult(ok: false, code: sbRes.code.rawValue, policy: policy.rawValue, error: sbRes.error, elapsed_ms: elapsedMs())
+        }
+
+        // 记录侧边栏原始滚动位置并先复位至顶部，防止侧边栏位于中下部时新建对话回弹顶部引发历史会话视口漂移假阳性
+        let origSidebarScroll = readSidebarScrollPos(mw)
+        var sidebarScrolledToTop = false
+        if let origPos = origSidebarScroll, origPos > 0.01 {
+            if setSidebarScrollPos(mw, value: 0.0) {
+                sidebarScrolledToTop = true
+                usleep(kSidebarScrollSettleUs)
+            }
+        }
+        let prepareStartedAt = Date().timeIntervalSince1970
+        let beforeIds = Set(listSidebarConversations(mw).map { $0.id })
+        let snap = captureDesktopSnapshot(app: app, mw: mw)
+        var restoreSteps: [String] = []
+        var restored = false
+        func restoreOnce() {
+            if !restored {
+                restoreSteps = restoreDesktopSnapshot(snap, app: app, axApp: axApp)
+                restored = true
+            }
+        }
+        defer {
+            restoreOnce()
+            if sidebarScrolledToTop, let origPos = origSidebarScroll, let wEnd = getMainWindow(axApp) {
+                _ = setSidebarScrollPos(wEnd, value: origPos)
+                usleep(kSidebarScrollRestoreUs)
+            }
+        }
+
+        guard startNewTaskExplicit(axApp, mw) else {
+            restoreOnce()
+            return JSONResult(ok: false, code: HelperExitCode.strictBackgroundBlocked.rawValue, policy: policy.rawValue, error: "Failed to start a new Task Mode conversation", desktop_restored: restored, restore_steps: restoreSteps, elapsed_ms: elapsedMs())
+        }
+        let dupBasePrep = hasDuplicateFolderBasename(targetCanonical: mountCanonical, connectedFolders: acct.connectedFolders)
+        let bindRes = bindAuthorizedFolderViaMenuExplicit(
+            axApp,
+            mountCanonical: mountCanonical,
+            hasDuplicateBasename: dupBasePrep
+        )
+        restoreOnce()
+        guard bindRes.ok else {
+            return JSONResult(ok: false, code: HelperExitCode.unmountedOrNoSlot.rawValue, policy: policy.rawValue, error: bindRes.error, desktop_restored: restored, restore_steps: restoreSteps, elapsed_ms: elapsedMs())
+        }
+
+        let requestedNameRaw = parseFlagValue("--name") ?? ""
+        let defaultProjName = URL(fileURLWithPath: projCanonical).lastPathComponent
+        let targetSlotName = sanitizeSlotTitle(
+            requestedNameRaw.isEmpty ? "[GA] \(defaultProjName.isEmpty ? "project" : defaultProjName)" : requestedNameRaw
+        )
+        let initPrompt = "Initialize a dedicated background task. Reply only OK and do not modify any files."
+        let sub = submitPromptStrict(axApp, convId: "", prompt: initPrompt, skipPostWait: false,
+                                     expectedAccount: expectedAccount, mountCanonical: mountCanonical)
+        guard sub.state == .confirmed else {
+            return JSONResult(ok: false, code: sub.code.rawValue, policy: policy.rawValue, error: sub.error ?? "Slot initialization send was not confirmed", submission_state: sub.state.rawValue, desktop_restored: restored, restore_steps: restoreSteps, elapsed_ms: elapsedMs())
+        }
+
+        // 严格唯一归属校验：优先结合当前选中态与只读 ChatInfo2.store 创建时间排除历史会话视口漂移，绝不把早于建槽开始的历史会话写入 candidate_conv_ids
+        var newConvId = ""
+        var candidateIds: [String] = []
+        var ambiguousAdded = false
+        var cachedCreatedTimes: [String: Double]? = nil
+        var loadedCreatedTimes = false
+        _ = waitUntil(timeoutSec: 6.0, intervalMs: 120) {
+            guard let w2 = getMainWindow(axApp) else { return false }
+            let addedItems = listSidebarConversations(w2).filter { !beforeIds.contains($0.id) }
+            if addedItems.isEmpty { return false }
+            if addedItems.count > 1 && !loadedCreatedTimes {
+                loadedCreatedTimes = true
+                if let alias = acct.alias, !alias.isEmpty {
+                    cachedCreatedTimes = readChatInfoCreatedTimesReadOnly(accountAlias: alias)
+                }
+            }
+            let addedTuples = addedItems.map { (id: $0.id, selected: isElementOrRowSelected($0.element)) }
+            let resolved = resolvePrepareSlotCandidate(
+                added: addedTuples,
+                createdTimes: cachedCreatedTimes,
+                startedAtEpoch: prepareStartedAt
+            )
+            if !resolved.newConvId.isEmpty {
+                newConvId = resolved.newConvId
+                candidateIds = resolved.candidateIds
+                ambiguousAdded = false
+                return true
+            }
+            candidateIds = resolved.candidateIds
+            ambiguousAdded = resolved.ambiguous
+            return false
+        }
+        guard !ambiguousAdded, !newConvId.isEmpty else {
+            return JSONResult(
+                ok: false,
+                code: HelperExitCode.slotUnhealthy.rawValue,
+                policy: policy.rawValue,
+                error: ambiguousAdded
+                    ? "Multiple new conversation IDs (\(candidateIds.count)) appeared in sidebar after initialization; reporting candidates"
+                    : "Initialization sent but no unique selected conv_id was detected in sidebar; refusing to register slot",
+                candidate_conv_ids: candidateIds.isEmpty ? nil : candidateIds,
+                submission_state: SubmissionOutcomeState.submissionUnknown.rawValue,
+                desktop_restored: restored,
+                restore_steps: restoreSteps,
+                elapsed_ms: elapsedMs()
+            )
+        }
+
+        usleep(350_000)
+        var idleStableStreak = 0
+        let idleReady = waitUntil(timeoutSec: 25.0, intervalMs: 250) {
+            guard let w3 = getMainWindow(axApp),
+                  let cur = findSidebarConversationById(w3, convId: newConvId),
+                  isElementOrRowSelected(cur.element) else {
+                idleStableStreak = 0
+                return false
+            }
+            if !isStableStoppedBadge(cur.badge) || cur.badge == .failed {
+                idleStableStreak = 0
+                return false
+            }
+            guard hasStopButtonStrict(w3) == false else {
+                idleStableStreak = 0
+                return false
+            }
+            idleStableStreak += 1
+            return idleStableStreak >= 2
+        }
+        guard idleReady else {
+            return JSONResult(
+                ok: false,
+                code: HelperExitCode.slotUnhealthy.rawValue,
+                policy: policy.rawValue,
+                error: "Slot initialization reply did not finish within 25s; reporting conv_id for quarantine",
+                conv_id: newConvId,
+                submission_state: SubmissionOutcomeState.submissionUnknown.rawValue,
+                desktop_restored: restored,
+                restore_steps: restoreSteps,
+                elapsed_ms: elapsedMs()
+            )
+        }
+
+        // 在同一次 explicit-setup 维护窗口内尝试精确重命名侧边栏会话；若 UI 改版失败则安全降级不阻断建槽，且确保不残留弹窗！
+        let mwForRename = getMainWindow(axApp) ?? mw
+        let renameSnap = captureDesktopSnapshot(app: app, mw: mwForRename)
+        let renameRes = renameConversationExplicit(
+            axApp, app: app, convId: newConvId, title: targetSlotName,
+            retryAfterUnconfirmedTitle: hasFlag("--retry-rename")
+        )
+        let renameRestore = restoreDesktopSnapshot(renameSnap, app: app, axApp: axApp)
+        let allRestoreSteps = restoreSteps + renameRestore
+        let fallbackDesc = (renameRes.sidebarDesc ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalDisplayName = renameRes.ok ? (renameRes.appliedTitle ?? targetSlotName) : fallbackDesc
+
+        return JSONResult(
+            ok: true,
+            code: 0,
+            policy: policy.rawValue,
+            message: "slot_ready",
+            account_state: acct.state.rawValue,
+            active_user_alias: acct.alias,
+            mount_dir: mountCanonical,
+            target_dir: projCanonical,
+            conv_id: newConvId,
+            conv_found: true,
+            sidebar_desc: renameRes.sidebarDesc,
+            display_name: finalDisplayName,
+            renamed: renameRes.ok,
+            rename_warning: renameRes.warning,
+            modal_dismissed: renameRes.modalDismissed ?? (prePrepModal.hadModal ? true : nil),
+            modal_diagnostic: renameRes.modalDiagnostic ?? prePrepModal.diagnostic,
+            desktop_restored: restored || !renameRestore.isEmpty,
+            restore_steps: allRestoreSteps,
+            elapsed_ms: elapsedMs()
+        )
+    }
+
+    // MARK: - rename-slot (Explicit Maintenance Only — Refused Under strict-background!)
+
+    if cmd == "rename-slot" {
+        guard policy == .explicitSetup else {
+            return JSONResult(
+                ok: false,
+                code: HelperExitCode.strictBackgroundBlocked.rawValue,
+                policy: policy.rawValue,
+                error: "rename-slot interacts with sidebar context menus and rename modal and is forbidden under strict-background policy; pass --policy explicit-setup",
+                elapsed_ms: elapsedMs()
+            )
+        }
+        guard let convId = parseFlagValue("--conv-id"), !convId.isEmpty,
+              let rawName = parseFlagValue("--name"), !rawName.isEmpty else {
+            return JSONResult(ok: false, code: HelperExitCode.invalidArgs.rawValue, error: "rename-slot requires --conv-id and --name")
+        }
+        let cleanName = sanitizeSlotTitle(rawName)
+        guard !cleanName.isEmpty else {
+            return JSONResult(ok: false, code: HelperExitCode.invalidArgs.rawValue, error: "rename-slot --name is empty after sanitization")
+        }
+        let expectedAcct = parseFlagValue("--expected-account") ?? ""
+        let acct = resolveAccountAndConnectedFolders()
+        if !expectedAcct.isEmpty {
+            if acct.state == .ambiguousOrMissing || !matchesExpectedAccount(expectedAcct, actualAccount: acct.alias) {
+                return JSONResult(
+                    ok: false,
+                    code: HelperExitCode.accountAmbiguous.rawValue,
+                    policy: policy.rawValue,
+                    error: "Active account does not match slot account (expected \(expectedAcct), actual \(acct.alias ?? "unknown"))",
+                    account_state: acct.state.rawValue,
+                    active_user_alias: acct.alias,
+                    conv_id: convId,
+                    account_verified: false,
+                    elapsed_ms: elapsedMs()
+                )
+            }
+        }
+        let appRes = resolveGeminiApp(policy: .explicitSetup)
+        guard let app = appRes.app else {
+            return JSONResult(ok: false, code: appRes.code.rawValue, policy: policy.rawValue, error: appRes.error, elapsed_ms: elapsedMs())
+        }
+        let axApp = AXUIElementCreateApplication(app.processIdentifier)
+        let winRes = resolveMainWindow(axApp, app: app, policy: .explicitSetup)
+        guard let mw = winRes.window else {
+            return JSONResult(ok: false, code: winRes.code.rawValue, policy: policy.rawValue, error: winRes.error, elapsed_ms: elapsedMs())
+        }
+        let sbRes = checkOrEnsureSidebarVisible(axApp, policy: .explicitSetup)
+        guard sbRes.ok else {
+            return JSONResult(ok: false, code: sbRes.code.rawValue, policy: policy.rawValue, error: sbRes.error, elapsed_ms: elapsedMs())
+        }
+
+        let snap = captureDesktopSnapshot(app: app, mw: mw)
+        var restoreSteps: [String] = []
+        var restored = false
+        func restoreOnce() {
+            if !restored {
+                restoreSteps = restoreDesktopSnapshot(snap, app: app, axApp: axApp)
+                restored = true
+            }
+        }
+        defer { restoreOnce() }
+
+        let renameRes = renameConversationExplicit(axApp, app: app, convId: convId, title: cleanName)
+        restoreOnce()
+        guard renameRes.ok else {
+            return JSONResult(
+                ok: false,
+                code: HelperExitCode.slotUnhealthy.rawValue,
+                policy: policy.rawValue,
+                error: renameRes.warning ?? "Failed to rename conversation",
+                account_state: acct.state.rawValue,
+                active_user_alias: acct.alias,
+                conv_id: convId,
+                sidebar_desc: renameRes.sidebarDesc,
+                renamed: false,
+                rename_warning: renameRes.warning,
+                modal_dismissed: renameRes.modalDismissed,
+                modal_diagnostic: renameRes.modalDiagnostic,
+                desktop_restored: restored,
+                restore_steps: restoreSteps,
+                elapsed_ms: elapsedMs()
+            )
+        }
+        return JSONResult(
+            ok: true,
+            code: 0,
+            policy: policy.rawValue,
+            message: "slot_renamed",
+            account_state: acct.state.rawValue,
+            active_user_alias: acct.alias,
+            conv_id: convId,
+            conv_found: true,
+            account_verified: !expectedAcct.isEmpty ? true : nil,
+            sidebar_desc: renameRes.sidebarDesc,
+            display_name: renameRes.appliedTitle ?? cleanName,
+            renamed: true,
+            modal_dismissed: renameRes.modalDismissed,
+            modal_diagnostic: renameRes.modalDiagnostic,
+            desktop_restored: restored,
+            restore_steps: restoreSteps,
+            elapsed_ms: elapsedMs()
+        )
+    }
+
+    return JSONResult(ok: false, code: HelperExitCode.invalidArgs.rawValue, error: "Unknown subcommand: \(cmd)")
+}
