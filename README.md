@@ -332,3 +332,71 @@ executors:
 Use a trusted connected folder. The app reads the plaintext task from `.onechat-gemini-ipc/<turn_id>/prompt.md` under that folder and writes `result.md` there. Onechat removes those files on normal completion, errors and cancellation. A crash or filesystem error can leave files behind. A completion marker detects incomplete responses but cannot authenticate a writer with access to the folder.
 
 Desktop turns sharing a state directory run one at a time. Keep `desktop_state_dir` private, absolute and outside connected folders; compiled helper binaries stay in the separate OS-private cache directory. Fresh slot creation runs one lightweight initialization turn before submitting the first user prompt. Gemini uses the model selected in its UI (so strict model pins with `allow_fallback=False` exclude `gemini_desktop`, while explicit executor pins still work). Onechat reports the observed model when available. The helper can continue past a verified backup-limit card without a backup. Tool approvals remain manual.
+
+## Web App Backend (Chrome Extension)
+
+`web_app` executors send chat requests through a local Chrome extension to Grok, ChatGPT,
+Perplexity, or DeepSeek. The extension uses Chrome Native Messaging and a private bridge.
+It automates the ordinary chat UI and does not bypass sign-in, CAPTCHA, or human
+verification. Check each provider's terms before using this backend.
+
+Export the unpacked extension with `onechat web extension-path`, load the directory at
+`chrome://extensions` with Developer mode enabled, install the host using the
+extension's 32-character ID, then reload the extension once and verify with `status`:
+
+```bash
+onechat web install-host --browser chrome --extension-id <extension-id>
+onechat web status
+```
+
+Supported browser names are `chrome`, `brave`, `edge`, `arc`, and `chromium`. Private host
+state defaults to `~/.onechat/web-bridge` on macOS/Linux and `%LOCALAPPDATA%\onechat\web-bridge`
+on Windows. `ONECHAT_WEB_BRIDGE_STATE` may select another absolute path. Keep the state
+directory outside the session `workdir` (avoid running with `workdir=$HOME` unless
+`ONECHAT_WEB_BRIDGE_STATE` / `web_state_dir` points elsewhere).
+
+Example executor entries:
+
+```yaml
+executors:
+  - id: grok-web
+    kind: web_app
+    profile: grok_web
+    model: grok-web
+    tier: 2
+    capabilities: [chat]
+    cost: free
+    family: xai
+  - id: chatgpt-search
+    kind: web_app
+    profile: chatgpt_web
+    model: chatgpt-web
+    tier: 3
+    capabilities: [chat]
+    cost: free
+    family: openai
+    web_mode: search
+  - id: perplexity-pro
+    kind: web_app
+    profile: perplexity_web
+    model: perplexity-web
+    tier: 2
+    capabilities: [chat]
+    cost: subscription
+    family: perplexity
+    web_mode: pro
+  - id: deepseek-web
+    kind: web_app
+    profile: deepseek_web
+    model: deepseek-web
+    tier: 1
+    capabilities: [chat]
+    cost: free
+    family: deepseek
+```
+
+These executors are chat-only and do not receive local workspace instructions, Git state,
+workspace handoff context, coding transcripts, or unverified session summaries. MCP users
+can route through configured web executors with `onechat_ask`; Chrome and the bridge must
+run on the MCP host machine. See [docs/web-app-extension.md](docs/web-app-extension.md)
+for platform setup and selector calibration.

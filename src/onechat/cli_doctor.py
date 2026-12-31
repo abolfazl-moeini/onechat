@@ -70,6 +70,7 @@ def _print_executors(client: AsfClient, echo: Callable[[str], None]) -> bool:
     usable_count = 0
     # M-23: report effective usability, including benchmark enabled/priority overrides.
     effective = {s.id: s for s in _explain_specs(client)[0]}
+    web_hosts_cache: list[str] | None = None
     for spec in client.config.executors:
         executor = client.executors.get(spec.id)
         eff_spec = effective.get(spec.id, spec)
@@ -89,6 +90,20 @@ def _print_executors(client: AsfClient, echo: Callable[[str], None]) -> bool:
 
             extras.append(f"app={'yes' if gemini_app_installed() else 'no'}")
             extras.append(f"compiler={'yes' if resolve_compiler() else 'no'}")
+        if spec.kind == "web_app":
+            from .executors.web_app.bridge import default_web_state_dir, is_bridge_alive
+            from .executors.web_app.installer import installed_hosts
+
+            if web_hosts_cache is None:
+                web_hosts_cache = installed_hosts()
+            st_dir = Path(spec.web_state_dir) if spec.web_state_dir else default_web_state_dir()
+            extras.extend(
+                [
+                    f"site={spec.profile}",
+                    f"host={'yes' if web_hosts_cache else 'no'}",
+                    f"bridge={'up' if is_bridge_alive(st_dir) else 'down'}",
+                ]
+            )
         suffix = f" {' '.join(extras)}" if extras else ""
         echo(
             f"{spec.id}: kind={spec.kind} tier={int(spec.tier)} "

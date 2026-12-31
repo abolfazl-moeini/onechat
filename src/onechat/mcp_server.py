@@ -594,11 +594,11 @@ class OneChatMcpServer:
             allow_fallback=args.allow_fallback,
             timeout_s=args.timeout_s or self._cfg.default_timeout_s,
         )
-        text, truncated = _truncate(reply.text, self._cfg.max_reply_chars)
+        text, local_truncated = _truncate(reply.text, self._cfg.max_reply_chars)
         return self._ok(
             {
                 "text": text,
-                "truncated": truncated,
+                "truncated": bool(reply.truncated or local_truncated),
                 "session_id": reply.session_id,
                 "executor_id": reply.executor_id,
                 "family": reply.family,

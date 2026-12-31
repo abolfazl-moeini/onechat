@@ -49,7 +49,7 @@ suite. Never make the default suite depend on a developer's real `~/.onechat` st
 | `quota.py` / `store.py` | Atomic usage reservations, rolling limits, cooldowns; SQLite WAL persistence, leases, turns, usage |
 | `router.py` / `router_helpers.py` | Turn lifecycle, failover, lease renewal/fencing, request construction, compaction, benchmark promotion |
 | `handoff.py` | Bounded handoff briefs, API message history, compaction |
-| `executors/` | `process.py` subprocess lifecycle; `cli.py` profile argv; `api.py` OpenAI streams; `gemini_desktop/` cross-platform native Gemini Desktop (macOS AX / Windows UIA); parsers |
+| `executors/` | `process.py` subprocess lifecycle; `cli.py` profile argv; `api.py` OpenAI streams; `gemini_desktop/` cross-platform native Gemini Desktop (macOS AX / Windows UIA); `web_app/` local Chrome Native Messaging bridge and MV3 extension; parsers |
 | `sdk.py` | `OneChatClient` / `Session` public API |
 | `cli.py`, `cli_repl.py`, `cli_doctor.py` | Typer entry points, REPL, diagnostics |
 | `mcp_server.py` | Zero-dep stdio MCP server (`initialize`/`tools/list`/`tools/call`) for `Gemini.app` and local MCP clients |
@@ -89,6 +89,11 @@ suite. Never make the default suite depend on a developer's real `~/.onechat` st
 10. **Release artifacts are complete.** Wheel and sdist include the full `LICENSE` and no
     `.DS_Store`/scratch files; publishing is gated on tests, tag==version, artifact checks,
     and a clean-install smoke test. GitHub Actions are pinned to full commit SHAs.
+11. **Web app access stays local and chat-only.** The `web_app` executor sends prompts only
+    through the private local bridge to the supported browser extension. It never receives
+    workspace bootstrap, Git state, or workspace handoff context; state directories must
+    remain private and outside workdirs. The extension must not bypass login, CAPTCHA, or
+    human verification, and must keep host permissions limited to its four configured sites.
 
 ## Configuration and profiles
 

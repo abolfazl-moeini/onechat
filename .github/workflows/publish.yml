@@ -56,13 +56,27 @@ jobs:
           sdists = list(dist.glob("*.tar.gz"))
           assert len(wheels) == 1 and len(sdists) == 1, "expected one wheel and one sdist"
           assert version in wheels[0].name and version in sdists[0].name
+          required_assets = (
+              "web_app/extension/manifest.json",
+              "web_app/extension/background.js",
+              "web_app/extension/content/common.js",
+              "web_app/extension/content/adapters/grok.js",
+              "web_app/extension/content/adapters/chatgpt.js",
+              "web_app/extension/content/adapters/perplexity.js",
+              "web_app/extension/content/adapters/deepseek.js",
+              "LICENSE.GeminiAgent",
+          )
           with zipfile.ZipFile(wheels[0]) as z:
               names = z.namelist()
               assert any(n.endswith("LICENSE") for n in names), "wheel missing LICENSE"
+              for asset in required_assets:
+                  assert any(n.endswith(asset) for n in names), f"wheel missing {asset}"
               assert not any(".DS_Store" in n for n in names), "wheel contains .DS_Store"
           with tarfile.open(sdists[0]) as t:
               names = t.getnames()
               assert any(n.endswith("LICENSE") for n in names), "sdist missing LICENSE"
+              for asset in required_assets:
+                  assert any(n.endswith(asset) for n in names), f"sdist missing {asset}"
               assert not any(".DS_Store" in n for n in names), "sdist contains .DS_Store"
           PY
       - name: Clean-install smoke test

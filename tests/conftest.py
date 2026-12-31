@@ -17,6 +17,9 @@ def _isolate_home(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.delenv("ONECHAT_CONFIG", raising=False)
     monkeypatch.delenv("ASF_CONFIG", raising=False)
+    monkeypatch.delenv("ONECHAT_WEB_BRIDGE_STATE", raising=False)
+    if sys.platform == "win32":
+        monkeypatch.setenv("LOCALAPPDATA", str(home / "AppData" / "Local"))
     yield
 
 

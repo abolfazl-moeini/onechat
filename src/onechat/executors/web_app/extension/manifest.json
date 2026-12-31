@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "onechat Web Bridge",
+  "version": "0.1.0",
+  "description": "Local bridge between onechat and supported AI web apps.",
+  "permissions": ["nativeMessaging", "tabs", "scripting", "alarms", "storage"],
+  "host_permissions": [
+    "https://grok.com/*",
+    "https://chatgpt.com/*",
+    "https://www.perplexity.ai/*",
+    "https://chat.deepseek.com/*"
+  ],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_title": "onechat Web Bridge" }
+}

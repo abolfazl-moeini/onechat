@@ -171,7 +171,7 @@ def test_usage_indexes_created_and_schema_version_2(tmp_path) -> None:
         version = s2.conn.execute(
             "SELECT version FROM schema_versions WHERE component='router'"
         ).fetchone()[0]
-        assert version == 6
+        assert version == 7
         indexes = {
             r["name"] for r in s2.conn.execute("SELECT name FROM sqlite_master WHERE type='index'")
         }
@@ -320,12 +320,12 @@ def test_executor_override_redacts_detail(tmp_path: Path, monkeypatch) -> None:
         s.close()
 
 
-def test_schema_version_is_6(store) -> None:
+def test_schema_version_is_7(store) -> None:
     from onechat.store import ROUTER_SCHEMA_VERSION
 
-    assert ROUTER_SCHEMA_VERSION == 6
+    assert ROUTER_SCHEMA_VERSION == 7
     rows = store._query("SELECT version FROM schema_versions WHERE component='router'")
-    assert rows[0]["version"] == 6
+    assert rows[0]["version"] == 7
 
 
 def test_set_cooldown_never_shortens_an_existing_longer_cooldown(store) -> None:
@@ -382,7 +382,7 @@ def test_usage_v4_migration_and_extended_accounting(tmp_path) -> None:
         store.conn.execute(
             "SELECT version FROM schema_versions WHERE component='router'"
         ).fetchone()[0]
-        == 6
+        == 7
     )
     store.close()
 
@@ -408,7 +408,7 @@ def test_usage_v5_direct_migration_to_v6(tmp_path) -> None:
             store.conn.execute(
                 "SELECT version FROM schema_versions WHERE component='router'"
             ).fetchone()[0]
-            == 6
+            == 7
         )
     finally:
         store.close()

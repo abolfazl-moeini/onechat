@@ -116,26 +116,39 @@ def handoff_brief(
     interrupted: bool,
     cfg: HandoffConfig,
     prompt: str = "",
+    *,
+    include_workspace: bool = True,
 ) -> str:
     """Full continuation brief: summary + recent turns + git state + optional note + prompt."""
-    recent = _bounded_recent(session, turns, git, cfg)
+    effective_git = git if include_workspace else ""
+    recent = _bounded_recent(session, turns, effective_git, cfg)
     summary = _bounded_summary(session, cfg)
 
     def build(recent_turns: list[dict[str, Any]]) -> str:
-        parts = [
-            f"Working directory: {_escape_context(str(session.get('workdir', '')))}\n",
-            "Summary of earlier conversation:\n",
-            f"{summary}\n",
-            "Recent turns, oldest first:\n",
-            f"{_turns_block(recent_turns, cfg) or '(none)'}\n",
-            "Workspace state:\n",
-            f"{_escape_context(git) or '(not a git repo)'}\n",
-        ]
+        parts = []
+        if include_workspace:
+            parts.append(f"Working directory: {_escape_context(str(session.get('workdir', '')))}\n")
+        parts.extend(
+            [
+                "Summary of earlier conversation:\n",
+                f"{summary}\n",
+                "Recent turns, oldest first:\n",
+                f"{_turns_block(recent_turns, cfg) or '(none)'}\n",
+            ]
+        )
+        if include_workspace:
+            parts.extend(["Workspace state:\n", f"{_escape_context(git) or '(not a git repo)'}\n"])
         if interrupted:
-            parts.append(
-                "The previous assistant was interrupted mid-task. Inspect the workspace "
-                "(git status/diff) and finish the task.\n"
-            )
+            if include_workspace:
+                parts.append(
+                    "The previous assistant was interrupted mid-task. Inspect the workspace "
+                    "(git status/diff) and finish the task.\n"
+                )
+            else:
+                parts.append(
+                    "The previous assistant was interrupted mid-task. "
+                    "Continue and finish the task.\n"
+                )
         return "".join(parts)
 
     budget = cfg.brief_max_chars - len(BRIEF_HEADER) - len(BRIEF_FOOTER)
@@ -171,7 +184,13 @@ def _brief_size(
     )
 
 
-def delta_brief(missed: list[dict[str, Any]], git: str, cfg: HandoffConfig) -> str:
+def delta_brief(
+    missed: list[dict[str, Any]],
+    git: str,
+    cfg: HandoffConfig,
+    *,
+    include_workspace: bool = True,
+) -> str:
     """Turns handled by other backends while this one was away (T11: capped)."""
     bounded = [] if cfg.recent_turns <= 0 else missed[-cfg.recent_turns :]
     block = _turns_block(bounded, cfg)
@@ -180,9 +199,9 @@ def delta_brief(missed: list[dict[str, Any]], git: str, cfg: HandoffConfig) -> s
     parts = [
         "Turns handled while you were away, oldest first:\n",
         f"{block or '(none)'}\n",
-        "Workspace state:\n",
-        f"{_escape_context(git) or '(not a git repo)'}\n",
     ]
+    if include_workspace:
+        parts.extend(["Workspace state:\n", f"{_escape_context(git) or '(not a git repo)'}\n"])
     body = _fit_context("".join(parts), cfg, keep_tail=True)
     return _frame_context(body, cfg, keep_tail=True)
 

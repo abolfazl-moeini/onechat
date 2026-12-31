@@ -407,6 +407,47 @@ def test_stale_native_session_invalidated_and_retried_fresh() -> None:
     assert row is not None and row["native_id"] == "nat-2"
 
 
+def test_web_app_auth_fails_over_and_stale_session_retries_fresh(tmp_path: Path) -> None:
+    web = ExecutorSpec(
+        id="web",
+        kind="web_app",
+        profile="grok_web",
+        model="grok-web",
+        tier=Tier.LOW,
+        capabilities=frozenset({Capability.CHAT}),
+        cost=CostClass.FREE,
+        family="xai",
+        web_state_dir=str(tmp_path / "onechat-web-state"),
+    )
+    fallback = FakeExecutor(
+        cli_spec("fallback", family="fallback", tier=2),
+        [TurnResult(stop=Stop.DONE, text="fallback answer")],
+    )
+    first = FakeExecutor(web, [TurnResult(stop=Stop.AUTH, error="sign in required")])
+    router, store, _ = make_router({"web": first, "fallback": fallback})
+    setup_session(store)
+    reply = asyncio.run(router.turn("s1", "q", need_any()))
+    assert reply.text == "fallback answer" and reply.switched_from == ["web"]
+
+    stale = FakeExecutor(
+        web,
+        [
+            TurnResult(stop=Stop.DONE, text="one", native_session_id="c/abc123"),
+            TurnResult(stop=Stop.ERROR, error="Failed to resume conversation: thread not found"),
+            TurnResult(stop=Stop.DONE, text="fresh", native_session_id="c/def456"),
+        ],
+    )
+    retry_router, retry_store, _ = make_router({"web": stale})
+    setup_session(retry_store)
+    asyncio.run(retry_router.turn("s1", "first", need_any(executor_id="web", allow_fallback=False)))
+    reply = asyncio.run(
+        retry_router.turn("s1", "second", need_any(executor_id="web", allow_fallback=False))
+    )
+    assert reply.text == "fresh"
+    assert stale.requests[1].native_session_id == "c/abc123"
+    assert stale.requests[2].native_session_id is None
+
+
 def test_returning_code_executor_keeps_interrupted_warning() -> None:
     """T12a: the interrupted note survives the native-delta path for CODE failover."""
     a = FakeExecutor(cli_spec("a", family="one"), [TurnResult(stop=Stop.ERROR, error="boom")])

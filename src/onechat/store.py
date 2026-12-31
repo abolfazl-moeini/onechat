@@ -20,7 +20,7 @@ from .redact import make_secret_redactor
 
 logger = logging.getLogger("onechat.store")
 
-ROUTER_SCHEMA_VERSION = 6
+ROUTER_SCHEMA_VERSION = 7
 
 
 class LeaseLost(Exception):
@@ -100,8 +100,14 @@ class Store:
     def _migrate(self) -> None:
         """Bump the recorded router schema version forward (T09: v1 -> v2, v3 subagent_role)."""
         cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(turns)").fetchall()}
-        if "subagent_role" not in cols:
-            self._conn.execute("ALTER TABLE turns ADD COLUMN subagent_role TEXT")
+        for name, sql_type in (
+            ("subagent_role", "TEXT"),
+            ("executor_kind", "TEXT"),
+            ("capability", "TEXT"),
+            ("truncated", "INT DEFAULT 0"),
+        ):
+            if name not in cols:
+                self._conn.execute(f"ALTER TABLE turns ADD COLUMN {name} {sql_type}")
         ccols = {
             row["name"] for row in self._conn.execute("PRAGMA table_info(cooldowns)").fetchall()
         }
@@ -244,21 +250,54 @@ class Store:
         stop: str,
         subagent_role: str | None = None,
         owner: str | None = None,
+        *,
+        executor_kind: str | None = None,
+        capability: str | None = None,
+        truncated: bool = False,
     ) -> None:
         clean = self._redact(text)
+        trunc_i = int(bool(truncated))
         if owner is None:
             self._exec(
                 "INSERT INTO turns(session_id, idx, role, text, executor_id, stop, created_at, "
-                "subagent_role) VALUES(?,?,?,?,?,?,?,?)",
-                (sid, idx, role, clean, executor_id, stop, time.time(), subagent_role),
+                "subagent_role, executor_kind, capability, truncated) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    sid,
+                    idx,
+                    role,
+                    clean,
+                    executor_id,
+                    stop,
+                    time.time(),
+                    subagent_role,
+                    executor_kind,
+                    capability,
+                    trunc_i,
+                ),
             )
             return
         with self._lock, self._conn:
             cur = self._conn.execute(
                 "INSERT INTO turns(session_id, idx, role, text, executor_id, stop, created_at, "
-                "subagent_role) SELECT ?,?,?,?,?,?,?,? "
+                "subagent_role, executor_kind, capability, truncated) "
+                "SELECT ?,?,?,?,?,?,?,?,?,?,? "
                 "WHERE EXISTS(SELECT 1 FROM sessions WHERE id=? AND lock_owner=?)",
-                (sid, idx, role, clean, executor_id, stop, time.time(), subagent_role, sid, owner),
+                (
+                    sid,
+                    idx,
+                    role,
+                    clean,
+                    executor_id,
+                    stop,
+                    time.time(),
+                    subagent_role,
+                    executor_kind,
+                    capability,
+                    trunc_i,
+                    sid,
+                    owner,
+                ),
             )
         if cur.rowcount != 1:
             raise LeaseLost(f"lease lost for session {sid}")
@@ -285,12 +324,13 @@ class Store:
         last_turn_idx: int,
         owner: str | None = None,
     ) -> None:
+        clean_nid = self._redact(native_id) if native_id else native_id
         if owner is None:
             self._exec(
                 "INSERT INTO native_sessions(session_id, executor_id, native_id, last_turn_idx) "
                 "VALUES(?,?,?,?) ON CONFLICT(session_id, executor_id) "
                 "DO UPDATE SET native_id=excluded.native_id, last_turn_idx=excluded.last_turn_idx",
-                (sid, executor_id, native_id, last_turn_idx),
+                (sid, executor_id, clean_nid, last_turn_idx),
             )
             return
         with self._lock, self._conn:
@@ -299,7 +339,7 @@ class Store:
                 "SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM sessions WHERE id=? AND lock_owner=?) "
                 "ON CONFLICT(session_id, executor_id) "
                 "DO UPDATE SET native_id=excluded.native_id, last_turn_idx=excluded.last_turn_idx",
-                (sid, executor_id, native_id, last_turn_idx, sid, owner),
+                (sid, executor_id, clean_nid, last_turn_idx, sid, owner),
             )
         if cur.rowcount != 1:
             raise LeaseLost(f"lease lost for session {sid}")
@@ -331,10 +371,11 @@ class Store:
         provider_record_id: str | None = None,
         served_model: str | None = None,
     ) -> None:
+        clean_nid = self._redact(native_id) if native_id else native_id
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
-                if self._dup_usage(executor_id, native_id, provider_record_id, None):
+                if self._dup_usage(executor_id, clean_nid, provider_record_id, None):
                     self._conn.commit()
                     return
                 self._conn.execute(
@@ -354,7 +395,7 @@ class Store:
                         cache_read_tokens,
                         cache_write_tokens,
                         session_cost_usd,
-                        native_id,
+                        clean_nid,
                         cost_class,
                         cost_status,
                         provider_record_id,
@@ -433,6 +474,7 @@ class Store:
         provider_record_id: str | None = None,
         served_model: str | None = None,
     ) -> None:
+        clean_nid = self._redact(native_id) if native_id else native_id
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -440,7 +482,7 @@ class Store:
                     "SELECT executor_id FROM usage WHERE id=?", (usage_id,)
                 ).fetchone()
                 if self._dup_usage(
-                    erow["executor_id"] if erow else None, native_id, provider_record_id, usage_id
+                    erow["executor_id"] if erow else None, clean_nid, provider_record_id, usage_id
                 ):
                     self._conn.execute(
                         "UPDATE usage SET input_tokens=0, output_tokens=0, cost_usd=0.0, "
@@ -461,7 +503,7 @@ class Store:
                         cache_read_tokens,
                         cache_write_tokens,
                         session_cost_usd,
-                        native_id,
+                        clean_nid,
                         cost_class,
                         cost_status,
                         provider_record_id,

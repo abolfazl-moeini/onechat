@@ -253,7 +253,7 @@ def _filter_model(
     matching = exact + sub
     if strict:
         # Desktop executors cannot programmatically enforce a model pin (UI controls model).
-        return [s for s in matching if s.kind != "gemini_desktop"]
+        return [s for s in matching if s.kind not in ("gemini_desktop", "web_app")]
     return matching + [s for s in cands if s not in matching] if matching else cands
 
 

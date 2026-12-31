@@ -97,6 +97,34 @@ def _should_bootstrap(need: Need, prompt: str) -> bool:
     )
 
 
+def _web_safe_history(
+    session: dict[str, Any],
+    turns: list[dict[str, Any]],
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Exclude coding, orphaned, and unverified turns plus summaries before web_app handoffs."""
+    safe_turns: list[dict[str, Any]] = []
+    last_user: dict[str, Any] | None = None
+    for turn in turns:
+        role = turn.get("role")
+        if role == "user":
+            # Only pair the single immediately preceding user turn; drop orphaned/failed prompts.
+            last_user = turn
+        elif role == "assistant":
+            if (
+                last_user is not None
+                and turn.get("executor_kind") == "web_app"
+                and turn.get("capability") in (None, Capability.CHAT.value)
+                and last_user.get("capability") != Capability.CODE.value
+            ):
+                safe_turns.append(last_user)
+                safe_turns.append(turn)
+            last_user = None
+        else:
+            last_user = None
+    safe_session = {**session, "summary": ""} if session.get("summary") else session
+    return safe_session, safe_turns
+
+
 def build_request(
     session: dict[str, Any],
     spec: Any,
@@ -111,7 +139,12 @@ def build_request(
     """Route the turn: native resume (+delta) / full handoff / fresh prompt."""
     wd = Path(session["workdir"]).expanduser().resolve()
     t_s, i_s = need.timeout_s or config.turn_timeout_s, config.inactivity_timeout_s
-    boot = _should_bootstrap(need, prompt)
+    is_web = spec.kind == "web_app"
+    boot = _should_bootstrap(need, prompt) and not is_web
+    if is_web:
+        session, turns = _web_safe_history(session, turns)
+        git_text = ""
+        interrupted = False
     if spec.kind == "api":
         act = prompt if turns or not boot else bootstrap_prompt(prompt, wd)
         msgs = api_messages(session, turns, act, config.handoff)
@@ -124,7 +157,15 @@ def build_request(
         )
 
     brief = (
-        handoff_brief(session, turns, git_text, interrupted, config.handoff, prompt=prompt)
+        handoff_brief(
+            session,
+            turns,
+            git_text,
+            interrupted,
+            config.handoff,
+            prompt=prompt,
+            include_workspace=not is_web,
+        )
         if (turns or interrupted)
         else (bootstrap_prompt(prompt, wd) if boot else prompt)
     )
@@ -154,7 +195,9 @@ def _native_request(
     inactivity_s = config.inactivity_timeout_s
     prefix = ""
     if missed or interrupted:
-        prefix = delta_brief(missed, git_text, config.handoff)
+        prefix = delta_brief(
+            missed, git_text, config.handoff, include_workspace=spec.kind != "web_app"
+        )
         if interrupted and need.capability == Capability.CODE:
             prefix += "The previous assistant was interrupted mid-task. Inspect workspace.\n"
     return TurnRequest(
@@ -214,7 +257,7 @@ def make_summarizer(
     from .selector import Need, order_candidates
 
     async def summarize(text: str) -> str:
-        specs = [e.spec for e in executors.values()]
+        specs = [e.spec for e in executors.values() if e.spec.kind != "web_app"]
         cands = order_candidates(
             Need(task_kind="summarize"), Tier.LOW, specs, usable, config.tier_policy
         )
@@ -297,10 +340,7 @@ def advance_native(
         if resumed:
             prev = store.get_native(session_id, spec.id)
             if prev and prev.get("native_id") and prev["native_id"] != result.native_session_id:
-                msg = (
-                    f"warning: {spec.id} rotated native session on resume: "
-                    f"{prev['native_id']} -> {result.native_session_id}"
-                )
+                msg = f"warning: {spec.id} rotated native session on resume"
                 logger.warning(msg)
                 warnings.append(msg)
         store.set_native(session_id, spec.id, result.native_session_id, assistant_idx, owner=owner)
@@ -311,7 +351,7 @@ def advance_native(
             store.set_native(
                 session_id, spec.id, str(native["native_id"]), assistant_idx, owner=owner
             )
-    elif spec.kind in ("cli", "gemini_desktop"):
+    elif spec.kind in ("cli", "gemini_desktop", "web_app"):
         msg = f"warning: {spec.id} returned no native_session_id on fresh turn in {session_id}"
         logger.warning(msg)
         warnings.append(msg)

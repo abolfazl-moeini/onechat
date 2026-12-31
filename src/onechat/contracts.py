@@ -18,6 +18,12 @@ from .transport import ErrorKind
 
 _LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 _INSECURE_TRUE = {"1", "true", "yes", "on"}
+WEB_APP_PROFILE_MODES: dict[str, tuple[str, ...]] = {
+    "grok_web": ("default", "deepsearch", "think"),
+    "chatgpt_web": ("default", "search", "deep_research"),
+    "perplexity_web": ("default", "pro"),
+    "deepseek_web": ("default", "search", "deepthink", "deepthink_search"),
+}
 
 
 class Tier(IntEnum):
@@ -104,7 +110,7 @@ class ExecutorSpec(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     id: str
-    kind: Literal["cli", "api", "gemini_desktop"]
+    kind: Literal["cli", "api", "gemini_desktop", "web_app"]
     profile: str | None = None
     model: str
     model_key: str | None = None
@@ -121,6 +127,8 @@ class ExecutorSpec(BaseModel):
     base_url: str | None = None
     api_key_env: str | None = None
     desktop_state_dir: str | None = None
+    web_mode: str | None = None
+    web_state_dir: str | None = None
     limits: Limits = Field(default_factory=Limits)
     priority: int = 100
     enabled: bool = True
@@ -158,6 +166,33 @@ class ExecutorSpec(BaseModel):
 
     @model_validator(mode="after")
     def _validate_shape(self) -> ExecutorSpec:
+        if self.kind != "web_app" and (self.web_mode is not None or self.web_state_dir is not None):
+            raise ValueError("web_mode and web_state_dir require a web_app executor")
+        if (
+            self.web_state_dir is not None
+            and not Path(self.web_state_dir).expanduser().is_absolute()
+        ):
+            raise ValueError("web_state_dir must be an absolute path")
+        if self.kind == "web_app":
+            if self.profile not in WEB_APP_PROFILE_MODES:
+                raise ValueError("web_app executor requires a supported profile")
+            if self.capabilities != frozenset({Capability.CHAT}):
+                raise ValueError("web_app executor capabilities must be exactly {CHAT}")
+            if any(
+                value is not None
+                for value in (
+                    self.base_url,
+                    self.api_key_env,
+                    self.reasoning_effort,
+                    self.desktop_state_dir,
+                )
+            ):
+                raise ValueError("web_app executor must not set API or desktop fields")
+            if (
+                self.web_mode is not None
+                and self.web_mode not in WEB_APP_PROFILE_MODES[self.profile]
+            ):
+                raise ValueError("web_mode is not supported by this web_app profile")
         if self.kind == "cli" and not self.profile:
             raise ValueError("cli executor requires a profile")
         if self.kind == "cli" and not self.capabilities:
@@ -259,6 +294,7 @@ class TurnResult(BaseModel):
     duration_s: float = Field(default=0.0, ge=0)
     served_model: str | None = None
     served_model_reason: Literal["no_model_call", "not_reported", "unconfirmed"] | None = None
+    truncated: bool = False
 
 
 OnEvent = Callable[[Event], None]
@@ -284,6 +320,7 @@ class Reply(BaseModel):
     served_model: str | None = None
     served_model_reason: Literal["no_model_call", "not_reported", "unconfirmed"] | None = None
     family: str = ""
+    truncated: bool = False
 
 
 class NoExecutorAvailable(Exception):

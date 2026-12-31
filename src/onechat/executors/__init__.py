@@ -7,8 +7,9 @@ from ..contracts import Executor, ExecutorSpec
 from .api import ApiExecutor
 from .cli import CliExecutor
 from .gemini_desktop import GeminiDesktopExecutor
+from .web_app.executor import WebAppExecutor
 
-__all__ = ["GeminiDesktopExecutor", "build_executor"]
+__all__ = ["GeminiDesktopExecutor", "WebAppExecutor", "build_executor"]
 
 
 def build_executor(spec: ExecutorSpec, profiles: dict[str, CliProfile]) -> Executor:
@@ -17,6 +18,8 @@ def build_executor(spec: ExecutorSpec, profiles: dict[str, CliProfile]) -> Execu
         return ApiExecutor(spec)
     if spec.kind == "gemini_desktop":
         return GeminiDesktopExecutor(spec)
+    if spec.kind == "web_app":
+        return WebAppExecutor(spec)
     if spec.profile not in profiles:
         raise KeyError(f"unknown profile {spec.profile!r} for executor {spec.id!r}")
     return CliExecutor(spec, profiles[spec.profile])

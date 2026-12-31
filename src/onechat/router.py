@@ -190,7 +190,9 @@ class Router:
         cands, eligible, specs, eff_need = self._prepare_cands(session_id, prompt, need, tier)
         if not cands:
             raise NoExecutorAvailable(retry_at=self.quota.earliest_available(eligible))
-        assistant_idx = self._append_user(session_id, prompt, owner)
+        assistant_idx = self._append_user(
+            session_id, prompt, owner, capability=eff_need.capability.value
+        )
         failed: list[str] = []
         attempts = cands[: self.max_attempts]
         for idx, spec in enumerate(attempts, 1):
@@ -269,14 +271,28 @@ class Router:
             return clamp_tier(exp, prompt, policy)
         return resolve_tier(need, prompt, policy)
 
-    def _append_user(self, session_id: str, prompt: str, owner: str) -> int:
+    def _append_user(
+        self, session_id: str, prompt: str, owner: str, capability: str | None = None
+    ) -> int:
         """Store the user turn once (T12a): a retry of the SAME prompt reuses the row."""
         turns = self.store.turns(session_id)
-        if turns and turns[-1]["role"] == "user" and turns[-1]["text"] == prompt:
+        if (
+            turns
+            and turns[-1]["role"] == "user"
+            and turns[-1]["text"] == prompt
+            and turns[-1].get("capability") == capability
+        ):
             return int(turns[-1]["idx"]) + 1
         idx = self.store.next_turn_idx(session_id)
         self.store.append_turn(
-            session_id, idx, "user", prompt, executor_id="", stop="done", owner=owner
+            session_id,
+            idx,
+            "user",
+            prompt,
+            executor_id="",
+            stop="done",
+            owner=owner,
+            capability=capability,
         )
         return idx + 1
 
@@ -344,6 +360,15 @@ class Router:
         run_id: str | None,
     ) -> tuple[TurnResult, bool]:
         executor = self.executors[spec.id]
+        if spec.kind == "web_app":
+            native = self.store.get_native(session_id, spec.id)
+            if native and native.get("native_id"):
+                from .executors.web_app.protocol import validate_conversation_id
+
+                try:
+                    validate_conversation_id(spec.profile, str(native["native_id"]))
+                except ValueError:
+                    self.store.set_native(session_id, spec.id, "", -1, owner=owner)
         req = await self._build_request(session_id, spec, need, prompt, failed)
         tool_seen = False
 
@@ -445,6 +470,9 @@ class Router:
             stop=result.stop.value,
             subagent_role=need.role if need else None,
             owner=owner,
+            executor_kind=spec.kind,
+            capability=need.capability.value if need else None,
+            truncated=result.truncated,
         )
         warnings = advance_native(
             self.store, session_id, spec, result, assistant_idx, resumed, owner=owner
@@ -478,6 +506,7 @@ class Router:
             served_model=result.served_model,
             served_model_reason=result.served_model_reason,
             family=spec.family,
+            truncated=result.truncated,
         )
 
     async def _safe_compact(

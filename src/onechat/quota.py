@@ -461,12 +461,13 @@ class QuotaBook:
             return
         existing = self._store.get_cooldown(spec.id) or {}
         is_structural = (
-            result.error_kind == "structural_local" and spec.kind in ("cli", "gemini_desktop")
+            result.error_kind == "structural_local"
+            and spec.kind in ("cli", "gemini_desktop", "web_app")
         ) or (
             result.error_kind in (None, "other")
             and self._is_structural_error(spec, result, profiles)
         )
-        if sole_usable and (spec.kind == "gemini_desktop" or not is_structural):
+        if sole_usable and (spec.kind in ("gemini_desktop", "web_app") or not is_structural):
             return
         demonstrated = int(existing.get("strikes") or 0) >= 1
         needs_gate = self._policy.min_requests > 1 and not is_structural
