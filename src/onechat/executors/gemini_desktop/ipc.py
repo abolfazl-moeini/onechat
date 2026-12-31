@@ -6,6 +6,7 @@ import contextlib
 import os
 import re
 import stat
+import sys
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -154,8 +155,9 @@ def _build_prompt_file(*, rel_work: str, result_rel: str, done_marker: str, prom
         f"# User Task\n"
         f"{prompt.rstrip()}\n\n"
         f"# Delivery Contract\n"
-        f"Write your complete Markdown response to `{result_rel}` (UTF-8), "
-        f"ending with the exact line:\n"
+        f"Complete all requested file reads, edits, and checks FIRST. "
+        f"Only after every file modification is saved to disk, write your complete Markdown "
+        f"response to `{result_rel}` (UTF-8), ending with the exact line:\n"
         f"`{done_marker}`\n"
     )
 
@@ -163,9 +165,9 @@ def _build_prompt_file(*, rel_work: str, result_rel: str, done_marker: str, prom
 def build_wrapper_prompt(ipc: TurnIPC) -> str:
     """Short wrapper sent via AX/UIA so the real prompt stays out of argv and clipboard."""
     return (
-        f"Read `{ipc.rel_prompt}` completely and execute the task described in it. "
-        f"Write the final Markdown response to `{ipc.rel_result}` ending with the exact line "
-        f"`{ipc.done_marker}`."
+        f"Read `{ipc.rel_prompt}` completely and execute all steps described in it. "
+        f"Only after all file edits are saved to disk, write the final Markdown response to "
+        f"`{ipc.rel_result}` ending with the exact line `{ipc.done_marker}`."
     )
 
 
@@ -230,6 +232,18 @@ def _remove_files(ipc: TurnIPC, tfd: int | None, *, prompt_only: bool = False) -
             os.unlink(_relative(path, tfd), dir_fd=tfd)
 
 
+def _remove_macos_finder_meta(ipc_root: Path, rfd: int | None) -> None:
+    if sys.platform != "darwin":
+        return
+    with contextlib.suppress(OSError):
+        entries = os.listdir(rfd if rfd is not None else ipc_root)
+        if entries == [".DS_Store"]:
+            target = _relative(ipc_root / ".DS_Store", rfd)
+            st = os.stat(target, dir_fd=rfd, follow_symlinks=False)
+            if stat.S_ISREG(st.st_mode):
+                os.unlink(target, dir_fd=rfd)
+
+
 def cleanup_turn_ipc(ipc: TurnIPC) -> None:
     """Unlink just our files, never recursively traverse model-controlled content."""
     with contextlib.suppress(OSError, ValueError):
@@ -238,5 +252,6 @@ def cleanup_turn_ipc(ipc: TurnIPC) -> None:
                 _remove_files(ipc, tfd)
             _check_identity(ipc.turn_dir, ipc.turn_dev_ino)
             os.rmdir(_relative(ipc.turn_dir, rfd), dir_fd=rfd)
+            _remove_macos_finder_meta(ipc.ipc_root, rfd)
         _check_identity(ipc.ipc_root, ipc.root_dev_ino)
         ipc.ipc_root.rmdir()

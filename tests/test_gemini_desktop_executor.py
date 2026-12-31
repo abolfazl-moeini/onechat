@@ -80,7 +80,10 @@ def test_ipc_roundtrip_and_symlink_rejection(tmp_path: Path) -> None:
 
     ipc = gd_ipc.create_turn_ipc(mount, proj, "oc_test_1", "Hello فارسی")
     assert ipc.prompt_path.is_file()
-    assert "Hello فارسی" in ipc.prompt_path.read_text(encoding="utf-8")
+    prompt_body = ipc.prompt_path.read_text(encoding="utf-8")
+    assert "Hello فارسی" in prompt_body
+    assert "Only after every file modification is saved to disk" in prompt_body
+    assert "Only after all file edits are saved to disk" in gd_ipc.build_wrapper_prompt(ipc)
     assert ipc.done_marker == "DONE:oc_test_1"
     assert gd_ipc.read_completed_result(ipc) is None
 
@@ -96,6 +99,26 @@ def test_ipc_roundtrip_and_symlink_rejection(tmp_path: Path) -> None:
     gd_ipc.cleanup_turn_ipc(ipc)
     assert not ipc.turn_dir.exists()
     assert not ipc.ipc_root.exists()
+
+    # On macOS, a Finder-created .DS_Store inside .onechat-gemini-ipc does not block root cleanup,
+    # while unrelated sibling entries keep .onechat-gemini-ipc intact.
+    ipc_ds = gd_ipc.create_turn_ipc(mount, proj, "oc_test_ds", "ds test")
+    (ipc_ds.ipc_root / ".DS_Store").write_bytes(b"finder")
+    with mock.patch.object(gd_ipc.sys, "platform", "darwin"):
+        gd_ipc.cleanup_turn_ipc(ipc_ds)
+    assert not ipc_ds.ipc_root.exists()
+
+    ipc_keep = gd_ipc.create_turn_ipc(mount, proj, "oc_test_keep", "keep test")
+    (ipc_keep.ipc_root / ".DS_Store").write_bytes(b"finder")
+    (ipc_keep.ipc_root / "other_turn").mkdir()
+    with mock.patch.object(gd_ipc.sys, "platform", "darwin"):
+        gd_ipc.cleanup_turn_ipc(ipc_keep)
+    assert ipc_keep.ipc_root.exists()
+    assert (ipc_keep.ipc_root / "other_turn").exists()
+    assert (ipc_keep.ipc_root / ".DS_Store").exists()
+    (ipc_keep.ipc_root / ".DS_Store").unlink()
+    (ipc_keep.ipc_root / "other_turn").rmdir()
+    ipc_keep.ipc_root.rmdir()
 
     # Symlink IPC root must be rejected
     evil_target = tmp_path / "outside"
